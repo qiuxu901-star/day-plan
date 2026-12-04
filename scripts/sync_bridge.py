@@ -23,8 +23,7 @@ import subprocess
 import urllib.request
 import urllib.error
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
-ROOT = REPO / "data"
+ROOT = pathlib.Path(__file__).resolve().parent
 EXPORT = ROOT / "export"
 CONFIG = pathlib.Path.home() / ".workbuddy" / "workboard" / "config.json"
 SKILL_DIR = pathlib.Path(
@@ -150,13 +149,17 @@ def platform_write(dbid, op, rid, payload):
               "delete": "batch_delete_database_records.py"}[op]
     if op == "add":
         recs = [wrap_oneof(payload, field_types(dbid))]
+        args = ["python3", str(SKILL_DIR / script),
+                "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     elif op == "update":
         recs = [{"record_id": rid,
                  "properties": wrap_oneof(payload, field_types(dbid))}]
+        args = ["python3", str(SKILL_DIR / script),
+                "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     else:
-        recs = [{"record_id": rid}]
-    args = ["python3", str(SKILL_DIR / script),
-            "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
+        # 删除脚本要的是 --record-ids（ID 列表），不是 --records 对象数组——之前传错导致"输入JSON为空"
+        args = ["python3", str(SKILL_DIR / script),
+                "--database-id", dbid, "--record-ids", json.dumps([rid], ensure_ascii=False)]
     p = subprocess.run(args, capture_output=True, text=True, timeout=180)
     if p.returncode != 0 or "error" in p.stdout.lower():
         raise RuntimeError(f"平台回写失败 {op} {rid}: {p.stdout[:200]} {p.stderr[:100]}")
@@ -186,6 +189,14 @@ def up_sync(cfg, dry=False):
     """新库 -> 平台。读 pending 逐条回写，成功后 ack。"""
     pending = api(cfg, "/api/sync/pending")
     result = {"total": len(pending), "written": 0, "acked": [], "errors": []}
+    # 一次性拉取各表当前值做缓存，避免每条队列都请求一次全表
+    live_cache={}
+    try:
+        for tb in ("task","time","inbox","review","week"):
+            r=api(cfg, f"/api/v1/{tb}?size=500")
+            live_cache[tb]=(r.get("items",r) if isinstance(r,dict) else r)
+    except Exception:
+        pass
     for item in pending:
         table, op, rid = item["table_name"], item["op"], item["record_id"]
         dbid = TABLES.get(table)
@@ -194,12 +205,33 @@ def up_sync(cfg, dry=False):
             continue
         try:
             payload = json.loads(item.get("payload") or "{}")
+            # 关键：回写时以本地库当前值为准，不用队列里的旧快照
+            # （否则修了本地字段后，旧 payload 仍带着坏值反复同步失败，队列永久卡死）
+            if op in ("add","update") and table in live_cache:
+                cur=next((r for r in live_cache[table] if r.get("record_id")==rid),None)
+                if cur:
+                    # 用当前库值覆盖 payload 里的同名字段
+                    for k,v in cur.items():
+                        if k in ("record_id","_id","_created_at","_updated_at","_origin","_sync_status","_content_hash"): continue
+                        if v not in (None,""): payload[k]=v
+            # 脏数据（如时长"2.5小时"）在 wrap_oneof 转 float 时会崩，先归一成数字，失败则跳过该条不阻断整批
+            if table == "time" and payload.get("时长") is not None:
+                import re as _re
+                _m = _re.search(r"\d+(?:\.\d+)?", str(payload["时长"]))
+                payload["时长"] = _m.group(0) if _m else ""
             if not dry:
                 platform_write(dbid, op, rid, payload)
                 api(cfg, "/api/sync/ack", "POST", {"ids": [item["id"]]})
                 result["acked"].append(item["id"])
             result["written"] += 1
         except Exception as e:
+            msg=str(e)
+            # 平台记录已不存在（之前删过但没ack）：更新/删除它无意义，视为完成并ack，避免永久卡队
+            if op in ("update","delete") and "record not found" in msg.lower():
+                if not dry:
+                    api(cfg, "/api/sync/ack", "POST", {"ids": [item["id"]]})
+                    result["acked"].append(item["id"])
+                continue
             result["errors"].append(f"{table}/{op}/{rid}: {e}")
     return result
 
