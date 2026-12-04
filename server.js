@@ -278,6 +278,46 @@ async function renderToolReply(tool, result, message, history){
   return '已处理完成（'+n+' 条），需要我把结果展开说清楚就告诉我。';
 }
 
+// 从对话历史里取最近一次带 recent 的记录清单（Agent 上一步操作过的记录）
+function recentFromHistory(history){
+  const h=Array.isArray(history)?history:[];
+  for(let i=h.length-1;i>=0;i--){
+    if(h[i] && h[i].role==='ai' && Array.isArray(h[i].recent) && h[i].recent.length) return h[i].recent;
+  }
+  return [];
+}
+
+// 从上一轮 AI 承诺文本里抽取它列出的任务名（书名号/引号内的名称），用于「标完成」这类简短确认
+function taskNamesFromLastPromise(history){
+  const h=Array.isArray(history)?history:[];
+  let lastAi='';
+  for(let i=h.length-1;i>=0;i--){ if(h[i]&&h[i].role==='ai'&&h[i].text){ lastAi=String(h[i].text); break; } }
+  if(!lastAi) return [];
+  // 抽取各种引号/书名号包裹的片段，以及表格里的任务名
+  const names=new Set();
+  const re=/[「『【\[(]([^」』】\])]{2,60})[」』】\])]/g;
+  let m; while((m=re.exec(lastAi))) { const v=m[1].trim(); if(v && !/^任务表?$|^已完成$|^标完成$/.test(v)) names.add(v); }
+  // 也抽取 **加粗** 的任务名
+  const re2=/\*\*([^*]{2,60})\*\*/g;
+  while((m=re2.exec(lastAi))){ const v=m[1].trim(); if(v && !/^(结论|详细|特殊情况|下一步|另外|任务表|已更新|已删除|共|条)$/.test(v)) names.add(v); }
+  return [...names];
+}
+// 批量把多个任务名标记完成（按名称包含匹配，返回每条结果）
+function batchMarkDone(names){
+  const out=[];
+  names.forEach(n=>{
+    const rows=db.prepare('SELECT record_id,任务名称,状态 FROM task').all()
+      .filter(r=>String(r['任务名称']||'').includes(n)||String(n).includes(String(r['任务名称']||''))).slice(0,3);
+    if(!rows.length){ out.push({名称:n,error:'未找到'}); return; }
+    const t=rows[0];
+    if(t['状态']==='已完成'){ out.push({名称:n,already:true,任务名称:t['任务名称']}); return; }
+    const r=updateRecord('task',t.record_id,{'状态':'已完成'},'agent-tool');
+    const aid=toolAudit('mark_done',{table:'task',record_id:t.record_id,任务名称:t['任务名称'],old_status:t['状态']});
+    out.push({名称:n,ok:true,任务名称:t['任务名称'],audit_id:aid});
+  });
+  return out;
+}
+
 // 确定性关键词路由：常见系统管理请求直接映射工具，不依赖 LLM 选择
 function toolByKeyword(text){
   const t=String(text||'');
@@ -1528,8 +1568,36 @@ async function handle(req,res){
     const b=await readBody(req);
     const message=String(b.message||'').trim();
     if(!message) return json(res,400,{detail:'消息不能为空'});
+    // 🆕 纯确认（标完成/好的/确认/是）：若上一轮 AI 承诺了批量标记，从承诺里抽任务名批量执行
+    if(/^(标完成|标记完成|标注完成|好的?|确认|是|对|可以|嗯)[。！!~\s]*$/.test(message)){
+      // 优先：用 history.recent 里的 record_id 精确标记（Agent 上一步操作过的记录）
+      const recents=recentFromHistory(b.history).filter(x=>x.record_id && x.table==='task');
+      let rows=[], source='';
+      if(recents.length){
+        rows=recents.map(t=>{
+          const cur=db.prepare('SELECT record_id,任务名称,状态 FROM task WHERE record_id=?').get(t.record_id);
+          if(!cur) return {名称:t['名称']||'',error:'记录不存在'};
+          if(cur['状态']==='已完成') return {名称:t['名称']||'',already:true,任务名称:cur['任务名称']};
+          const r=updateRecord('task',cur.record_id,{'状态':'已完成'},'agent-tool');
+          const aid=toolAudit('mark_done',{table:'task',record_id:cur.record_id,任务名称:cur['任务名称'],old_status:cur['状态']});
+          return {名称:t['名称']||'',ok:true,任务名称:cur['任务名称'],audit_id:aid};
+        });
+        source='recent';
+      } else {
+        // 回退：从上一轮 AI 承诺文本里抽任务名
+        const promised=taskNamesFromLastPromise(b.history);
+        if(promised.length){ rows=batchMarkDone(promised); source='promise'; }
+      }
+      if(rows.length){
+        const ok=rows.filter(x=>x.ok||x.already);
+        const aids=rows.map(x=>x.audit_id).filter(Boolean);
+        const txt='已标记 '+ok.length+' 条完成：\n'+ok.map(x=>'· '+x.任务名称+(x.already?'（原本已完成）':'')).join('\n');
+        return json(res,200,{ok:true,intent:'tool',confidence:1,reply:txt,
+          data:{tool:'batch_mark_done',result:rows,source},audit_ids:aids,undoable:aids.length>0});
+      }
+    }
     // 最高优先级：任何"标记完成"语义直接走 mark_done，绝不让 record/LLM 误判成新建
-    if(/标记.*完成|标成.*完成|标为.*完成|设为.*完成|置为.*完成|做完.*了|把.*完成|完成掉/.test(message)){
+    if(/标记.*完成|标成.*完成|标为.*完成|设为.*完成|置为.*完成|做完.*了|把.*完成|完成掉|标完成/.test(message)){
       let kw=message.replace(/^(把|请|帮|帮我|将|标记|标成|标为|设为|置为)/g,'')
         .replace(/(标记为|标成|标为|设为|置为|已完成|完成掉|完成)/g,'')
         .replace(/[了吧]$/g,'')
@@ -1728,6 +1796,16 @@ async function handle(req,res){
           last=next;
         }
         data={tool:last&&last.tool||chain[chain.length-1].tool,result,chain};
+        // 把工具链里涉及的所有记录回传为 recent，供下一句「标完成/改它们」精确定位（不靠文本猜）
+        const recent=[];
+        chain.forEach(c=>{
+          const r=c.result||{};
+          const rid=r.record_id;
+          if(rid && (r.任务名称||r.事项||r.内容)) recent.push({record_id:rid,table:'task',名称:r.任务名称||r.事项||r.内容});
+          (r.items||[]).forEach(x=>{ if(x&&x.record_id) recent.push({record_id:x.record_id,table:c.tool==='list_records'?r.table:'task',名称:x['任务名称']||x['事项']||x['内容']||''}); });
+          (r.candidates||[]).forEach(x=>{ if(x&&x.record_id) recent.push({record_id:x.record_id,table:'task',名称:x['任务名称']||''}); });
+        });
+        if(recent.length) data.recent=recent;
         reply=await renderToolReply(data.tool,result,message,b.history);
         return json(res,200,{ok:true,intent:'tool',confidence:conf,reply,data,
           audit_ids:auditChain,undoable:auditChain.length>0});
