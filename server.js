@@ -1699,11 +1699,38 @@ async function handle(req,res){
       }
       if(!tc || !TOOL_NAMES.includes(tc.tool)) return json(res,200,{ok:false,intent:'tool',reply:'没找到合适的工具，能说具体点吗？'});
       try{
-        const result=await executeTool(tc.tool,tc.args||{});
-        data={tool:tc.tool,result};
-        // 工具结果直接格式化为可读文本，禁止 LLM 重写（否则会忽略事实自由发挥）
-        reply=await renderToolReply(tc.tool,result,message,b.history);
-        return json(res,200,{ok:true,intent:'tool',confidence:conf,reply,data,audit_ids:result.audit_id?[result.audit_id]:[],undoable:!!result.audit_id});
+        const cfg=getAIConfig();  // 多步链需要配置（前面的 cfg 是 if 块内的局部量）
+        // 多步工具链：执行一步后把结果交回 LLM 决定下一步（如先 find_task 拿 id 再 update_record），
+        // 直到它不再调工具或达到上限。避免"只查不改却说改好了"。
+        const chain=[], auditChain=[]; let last=tc, result=null;
+        for(let step=0; step<5; step++){
+          if(!last || !TOOL_NAMES.includes(last.tool)) break;
+          result=await executeTool(last.tool,last.args||{});
+          chain.push({tool:last.tool,result});
+          if(result && result.audit_id) auditChain.push(result.audit_id);
+          // 用同一套选择逻辑，把已有结果告诉 LLM，问还要不要继续
+          const nextSys='你正在执行用户请求。已执行的步骤结果在下面 JSON 里。'
+            +'若任务未完成，选下一个工具输出严格 JSON：{"tool":"工具名","args":{参数}}；'
+            +'若已完成，只输出 {"tool":""}。不要输出其它文字。\n可用工具：\n'
+            +AGENT_TOOLS.map(t=>'- '+t.name+': '+t.desc+' | '+JSON.stringify(t.params)).join('\n')
+            +'\n原始请求：'+message+'\n已执行：'+JSON.stringify(chain).slice(0,6000);
+          let next=null;
+          try{
+            const rr=await fetch(cfg.base_url.replace(/\/+$/,'')+'/chat/completions',{
+              method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+cfg.api_key},
+              body:JSON.stringify({model:cfg.model,response_format:{type:'json_object'},messages:[
+                {role:'system',content:nextSys},{role:'user',content:'已执行结果：'+JSON.stringify(result).slice(0,3000)}
+              ]}),signal:AbortSignal.timeout(20000)});
+            const dd=await rr.json(); const rw=(dd.choices?.[0]?.message?.content||'').replace(/```json|```/g,'').trim();
+            const mm=rw.match(/\{[\s\S]*\}/); const obj=JSON.parse(mm?mm[0]:rw);
+            if(obj && TOOL_NAMES.includes(obj.tool)) next=obj; else break;
+          }catch(e){ break; }
+          last=next;
+        }
+        data={tool:last&&last.tool||chain[chain.length-1].tool,result,chain};
+        reply=await renderToolReply(data.tool,result,message,b.history);
+        return json(res,200,{ok:true,intent:'tool',confidence:conf,reply,data,
+          audit_ids:auditChain,undoable:auditChain.length>0});
       }catch(e){
         return json(res,200,{ok:false,intent:'tool',reply:'工具执行失败：'+String(e.message||e).slice(0,150)});
       }
