@@ -1596,6 +1596,26 @@ async function handle(req,res){
           data:{tool:'batch_mark_done',result:rows,source},audit_ids:aids,undoable:aids.length>0});
       }
     }
+    // 🆕 数值确认（按60/改成80/就60）：上一轮 AI 问时长并给了两个选项时，按 recent 精确改那条时间记录
+    const numConfirm=message.match(/^(?:按|改成|改为|设为|就|取)\s*(\d+(?:\.\d+)?)\s*(?:分钟|分|min)?[。！!~\s]*$/i);
+    if(numConfirm){
+      const val=numConfirm[1];
+      const recents=recentFromHistory(b.history).filter(x=>x.record_id && x.table==='time');
+      if(recents.length){
+        const out=[];
+        recents.forEach(t=>{
+          const cur=db.prepare('SELECT record_id,事项,时长 FROM time WHERE record_id=?').get(t.record_id);
+          if(!cur){ out.push({名称:t['名称']||'',error:'记录不存在'}); return; }
+          const r=updateRecord('time',cur.record_id,{'时长':val},'agent-tool');
+          const aid=toolAudit('confirm_duration',{table:'time',record_id:cur.record_id,事项:cur['事项'],新时长:val,旧时长:cur['时长']});
+          out.push({名称:cur['事项'],ok:true,时长:val,audit_id:aid});
+        });
+        const aids=out.map(x=>x.audit_id).filter(Boolean);
+        const txt='已按 '+val+' 分钟更新 '+out.length+' 条时间记录：\n'+out.map(x=>'· '+x.名称+' → '+x.时长+'分钟').join('\n');
+        return json(res,200,{ok:true,intent:'tool',confidence:1,reply:txt,
+          data:{tool:'confirm_duration',result:out},audit_ids:aids,undoable:aids.length>0});
+      }
+    }
     // 最高优先级：任何"标记完成"语义直接走 mark_done，绝不让 record/LLM 误判成新建
     if(/标记.*完成|标成.*完成|标为.*完成|设为.*完成|置为.*完成|做完.*了|把.*完成|完成掉|标完成/.test(message)){
       let kw=message.replace(/^(把|请|帮|帮我|将|标记|标成|标为|设为|置为)/g,'')
