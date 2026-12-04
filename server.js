@@ -1601,6 +1601,11 @@ async function handle(req,res){
     if(numConfirm){
       const val=numConfirm[1];
       const recents=recentFromHistory(b.history).filter(x=>x.record_id && x.table==='time');
+      if(!recents.length){
+        // 没有明确目标就绝不瞎改（尤其不能把"改成80"误解成改模型配置）
+        return json(res,200,{ok:true,intent:'tool',confidence:1,
+          reply:'你说的是把什么改成 '+val+'？我没找到刚讨论的那条记录，说具体一点我再改（比如「把XX的时长改成'+val+'」）。',data:{tool:'need_target'}});
+      }
       if(recents.length){
         const out=[];
         recents.forEach(t=>{
