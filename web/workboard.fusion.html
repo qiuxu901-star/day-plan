@@ -956,7 +956,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
       <button data-q="plan">📋 今日计划</button>
     </div>
     <form class="agent-composer" id="agentForm">
-      <textarea id="agentInput" placeholder="说一句话，比如：今天的计划是……（Enter 换行，Ctrl/⌘+Enter 发送）" rows="1" autocomplete="off"></textarea>
+      <textarea id="agentInput" placeholder="说一句话，比如：今天的计划是……（Enter 发送，Shift/Ctrl+Enter 换行）" rows="1" autocomplete="off"></textarea>
       <button id="agentSend" type="submit">发送</button>
     </form>
   </div>
@@ -4071,8 +4071,8 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if(inp && inp.tagName==='TEXTAREA'){
       inp.addEventListener('input', autoSizeAgentInput);
       inp.addEventListener('keydown', function(e){
-        // Ctrl/⌘+Enter 发送；单独 Enter 换行
-        if(e.key==='Enter' && (e.ctrlKey||e.metaKey)){
+        // Enter 发送；Shift+Enter 或 Ctrl/⌘+Enter 换行（浏览器默认换行，不拦截）
+        if(e.key==='Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey){
           e.preventDefault(); agentSend(inp.value);
         }
       });
