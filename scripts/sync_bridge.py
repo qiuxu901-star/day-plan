@@ -15,6 +15,7 @@
 """
 import json
 import os
+import re
 import sys
 import argparse
 import datetime
@@ -41,15 +42,173 @@ TABLES = {
     "inbox": "0j8YUMJbgCi635FVgC6LjL",
     "subtask": "SP2n6UsLiB4GqA7GWUZeKW",
 }
+META_KEYS = {"record_id", "_id", "_created_at", "_updated_at", "_origin", "_sync_status", "_content_hash"}
 
 
-def load_config():
-    if not CONFIG.exists():
-        raise SystemExit(f"缺少配置 {CONFIG}，需含 base_url/api_key")
-    cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-    if not cfg.get("base_url") or not cfg.get("api_key"):
-        raise SystemExit("config.json 必须含 base_url 和 api_key")
+def load_config(config_path=None):
+    p = pathlib.Path(config_path) if config_path else CONFIG
+    if not p.exists():
+        raise SystemExit(f"缺少配置 {p}，需含 base_url 以及 password 或 api_key")
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    if not cfg.get("base_url") or not (cfg.get("password") or cfg.get("api_key")):
+        raise SystemExit("config.json 必须含 base_url 以及 password（或 api_key）")
     return cfg
+
+
+def _parse_cn_num(s):
+    s = str(s or "").strip()
+    if not s:
+        return None
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        return float(s)
+    if s == "半":
+        return 0.5
+    mp = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+          "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if "十" in s:
+        parts = s.split("十")
+        if len(parts) == 2:
+            tens = 1 if parts[0] == "" else mp.get(parts[0])
+            ones = 0 if parts[1] == "" else mp.get(parts[1])
+            if tens is not None and ones is not None:
+                return float(tens * 10 + ones)
+    if s in mp:
+        return float(mp[s])
+    return None
+
+
+def parse_duration_minutes(val):
+    """将数值或中文时长（如 1小时30分 / 2.5小时 / 半小时 / 一个半小时 / 三十分钟）转为分钟数；无法解析返回 None。"""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(round(val))
+    s = str(val).strip()
+    if not s:
+        return None
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        return int(round(float(s)))
+    m = re.search(r"([一二两三四\d]+)\s*刻钟?", s)
+    if m:
+        k = _parse_cn_num(m.group(1))
+        if k is not None:
+            return int(round(k * 15))
+    tok = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十]+|半)"
+    m = re.search(rf"({tok})\s*个?半\s*(?:小?时|h)", s, re.I)
+    if m:
+        h = _parse_cn_num(m.group(1))
+        if h is not None:
+            return int(round((h + 0.5) * 60))
+    m = re.search(rf"({tok})\s*(?:个?小时|时|h)\s*半", s, re.I)
+    if m:
+        h = _parse_cn_num(m.group(1))
+        if h is not None:
+            return int(round((h + 0.5) * 60))
+    m = re.search(rf"({tok})\s*(?:个?小时|时|h)\s*(?:零|又)?\s*({tok})\s*(?:分钟?|mins?|m)?", s, re.I)
+    if m:
+        h, mi = _parse_cn_num(m.group(1)), _parse_cn_num(m.group(2))
+        if h is not None and mi is not None:
+            return int(round(h * 60 + mi))
+    m = re.search(rf"({tok})\s*(?:个?小时|时|hrs?|h)", s, re.I)
+    if m:
+        h = _parse_cn_num(m.group(1))
+        if h is not None:
+            return int(round(h * 60))
+    m = re.search(rf"({tok})\s*(?:分钟?|mins?|m)", s, re.I)
+    if m:
+        mi = _parse_cn_num(m.group(1))
+        if mi is not None:
+            return int(round(mi))
+    return None
+
+
+def _parse_json_from_stdout(stdout):
+    """从脚本输出中尽力提取结构化 JSON（兼容前面带日志行的输出）。"""
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    dec = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                obj, _ = dec.raw_decode(raw[idx:])
+                return obj
+            except Exception:
+                continue
+    return None
+
+
+def _check_platform_response(stdout, stderr, returncode):
+    """结构化检查平台脚本执行结果，避免把记录标题里的 'error' 误判为失败。"""
+    if returncode != 0:
+        raise RuntimeError(f"returncode={returncode}: {(stdout or '')[:200]} {(stderr or '')[:150]}")
+    obj = _parse_json_from_stdout(stdout)
+    if isinstance(obj, dict):
+        if obj.get("ok") is False or obj.get("success") is False:
+            raise RuntimeError(str(obj.get("error") or obj.get("message") or obj)[:260])
+        if str(obj.get("status", "")).lower() in ("error", "failed"):
+            raise RuntimeError(str(obj.get("error") or obj.get("message") or obj)[:260])
+        if obj.get("error") or obj.get("errors"):
+            err = obj.get("error") or obj.get("errors")
+            raise RuntimeError(str(err)[:260])
+        if isinstance(obj.get("failed"), list) and obj["failed"]:
+            raise RuntimeError(str(obj["failed"])[:260])
+        return obj
+    if isinstance(obj, list):
+        return obj
+    # 非 JSON 文本输出：仅检查明确的错误前缀或 stderr
+    low = (stdout or "").strip().lower()
+    if low.startswith(("error:", "traceback", "exception:")) or "record not found" in low:
+        raise RuntimeError((stdout or "")[:260])
+    return None
+
+
+def extract_platform_record_id(stdout, parsed=None):
+    """从平台 add 脚本响应中提取新分配的真实 record_id。"""
+    obj = parsed if parsed is not None else _parse_json_from_stdout(stdout)
+
+    def _pick(d):
+        if isinstance(d, str) and len(d) >= 6:
+            return d
+        if isinstance(d, dict):
+            for k in ("record_id", "recordId", "_id", "id"):
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        return None
+
+    if isinstance(obj, dict):
+        rid = _pick(obj)
+        if rid:
+            return rid
+        for list_key in ("records", "results", "items", "record_ids", "ids", "created"):
+            arr = obj.get(list_key)
+            if isinstance(arr, list) and arr:
+                rid = _pick(arr[0])
+                if rid:
+                    return rid
+        inner = obj.get("data")
+        if isinstance(inner, dict):
+            rid = _pick(inner)
+            if rid:
+                return rid
+            for list_key in ("records", "results", "items", "record_ids", "ids"):
+                arr = inner.get(list_key)
+                if isinstance(arr, list) and arr:
+                    rid = _pick(arr[0])
+                    if rid:
+                        return rid
+        elif isinstance(inner, list) and inner:
+            rid = _pick(inner[0])
+            if rid:
+                return rid
+    elif isinstance(obj, list) and obj:
+        rid = _pick(obj[0])
+        if rid:
+            return rid
+
+    m = re.search(r'(?:record_id|recordId)["\']?\s*[:=]\s*["\']?([A-Za-z0-9_-]{8,64})', stdout or "")
+    return m.group(1) if m else None
 
 
 def refresh_token(cfg):
@@ -136,14 +295,26 @@ def wrap_oneof(payload, types):
         elif t == "date":
             out[k] = {"date": str(v)}
         elif t == "number":
-            out[k] = {"number": v if isinstance(v, (int, float)) else float(v)}
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = {"number": v}
+            else:
+                s = str(v).strip()
+                if not s:
+                    continue
+                try:
+                    out[k] = {"number": float(s)}
+                except ValueError:
+                    mins = parse_duration_minutes(s)
+                    if mins is not None:
+                        out[k] = {"number": mins}
+                    # 无法转为数字的脏文本跳过，避免 float('') 崩溃卡队
         else:
             out[k] = {"text": str(v)}
     return out
 
 
 def platform_write(dbid, op, rid, payload):
-    """回写平台：add / update / delete。字段值按类型做 oneof 包装。"""
+    """回写平台：add / update / delete。字段值按类型做 oneof 包装；add 返回平台真实 record_id。"""
     script = {"add": "batch_add_database_records.py",
               "update": "batch_update_database_records.py",
               "delete": "batch_delete_database_records.py"}[op]
@@ -157,13 +328,37 @@ def platform_write(dbid, op, rid, payload):
         args = ["python3", str(SKILL_DIR / script),
                 "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     else:
-        # 删除脚本要的是 --record-ids（ID 列表），不是 --records 对象数组——之前传错导致"输入JSON为空"
+        # 删除脚本要的是 --record-ids（ID 列表），不是 --records 对象数组
         args = ["python3", str(SKILL_DIR / script),
                 "--database-id", dbid, "--record-ids", json.dumps([rid], ensure_ascii=False)]
     p = subprocess.run(args, capture_output=True, text=True, timeout=180)
-    if p.returncode != 0 or "error" in p.stdout.lower():
-        raise RuntimeError(f"平台回写失败 {op} {rid}: {p.stdout[:200]} {p.stderr[:100]}")
+    try:
+        parsed = _check_platform_response(p.stdout, p.stderr, p.returncode)
+    except Exception as e:
+        raise RuntimeError(f"平台回写失败 {op} {rid}: {e}")
+    if op == "add":
+        return extract_platform_record_id(p.stdout, parsed=parsed)
     return True
+
+
+def fetch_all_live(cfg, table):
+    """分页拉取服务端指定业务表全量记录，避免 500 条截断。"""
+    items = []
+    page = 1
+    while True:
+        r = api(cfg, f"/api/v1/{table}?page={page}&size=500")
+        if isinstance(r, dict):
+            batch = r.get("items", [])
+            items.extend(batch)
+            if not r.get("has_more") or not batch:
+                break
+            page = r.get("next_page") or (page + 1)
+        elif isinstance(r, list):
+            items.extend(r)
+            break
+        else:
+            break
+    return items
 
 
 def down_sync(cfg, dry=False):
@@ -186,52 +381,91 @@ def down_sync(cfg, dry=False):
 
 
 def up_sync(cfg, dry=False):
-    """新库 -> 平台。读 pending 逐条回写，成功后 ack。"""
+    """新库 -> 平台。读 pending 逐条回写，add 成功后先 remap 再 ack；失败写回 /api/sync/fail。"""
     pending = api(cfg, "/api/sync/pending")
-    result = {"total": len(pending), "written": 0, "acked": [], "errors": []}
-    # 一次性拉取各表当前值做缓存，避免每条队列都请求一次全表
-    live_cache={}
-    try:
-        for tb in ("task","time","inbox","review","week"):
-            r=api(cfg, f"/api/v1/{tb}?size=500")
-            live_cache[tb]=(r.get("items",r) if isinstance(r,dict) else r)
-    except Exception:
-        pass
+    result = {"total": len(pending), "written": 0, "acked": [], "remapped": [], "skipped": [], "errors": []}
+    # 按需分页拉取全部有效表当前值（覆盖 milestone/log 等全部表，不再截断 500 条）
+    live_cache = {}
+    needed_tables = {it.get("table_name") for it in pending if it.get("op") in ("add", "update") and it.get("table_name") != "subtask"}
+    for tb in needed_tables:
+        if tb in TABLES:
+            try:
+                live_cache[tb] = fetch_all_live(cfg, tb)
+            except Exception:
+                pass
+
+    id_remap_map = {}  # (table, old_id) -> new_id，保证同批后续 update/delete 使用新 ID
     for item in pending:
         table, op, rid = item["table_name"], item["op"], item["record_id"]
+        if table == "subtask":
+            # 平台 subtask 表已失效，跳过避免无意义报错
+            result["skipped"].append(item["id"])
+            continue
+        rid = id_remap_map.get((table, rid), rid)
         dbid = TABLES.get(table)
         if not dbid:
             result["errors"].append(f"未知表 {table} id={item['id']}")
             continue
         try:
             payload = json.loads(item.get("payload") or "{}")
-            # 关键：回写时以本地库当前值为准，不用队列里的旧快照
-            # （否则修了本地字段后，旧 payload 仍带着坏值反复同步失败，队列永久卡死）
-            if op in ("add","update") and table in live_cache:
-                cur=next((r for r in live_cache[table] if r.get("record_id")==rid),None)
+            # 回写时以本地库当前值为准，并保留用户显式清空（""）的字段
+            if op in ("add", "update") and table in live_cache:
+                cur = next((r for r in live_cache[table] if r.get("record_id") == rid), None)
                 if cur:
-                    # 用当前库值覆盖 payload 里的同名字段
-                    for k,v in cur.items():
-                        if k in ("record_id","_id","_created_at","_updated_at","_origin","_sync_status","_content_hash"): continue
-                        if v not in (None,""): payload[k]=v
-            # 脏数据（如时长"2.5小时"）在 wrap_oneof 转 float 时会崩，先归一成数字，失败则跳过该条不阻断整批
-            if table == "time" and payload.get("时长") is not None:
-                import re as _re
-                _m = _re.search(r"\d+(?:\.\d+)?", str(payload["时长"]))
-                payload["时长"] = _m.group(0) if _m else ""
+                    if op == "add":
+                        for k, v in cur.items():
+                            if k in META_KEYS or v is None:
+                                continue
+                            payload[k] = v
+                    else:
+                        # update：对队列中声明修改的字段用库内最新值覆盖（允许 "" 同步清空）
+                        for k in list(payload.keys()):
+                            if k in META_KEYS:
+                                continue
+                            if k in cur:
+                                payload[k] = "" if cur[k] is None else cur[k]
+                        # 同时补齐库内其余非空业务字段（防旧快照缺关键列）
+                        for k, v in cur.items():
+                            if k in META_KEYS or k in payload:
+                                continue
+                            if v not in (None, ""):
+                                payload[k] = v
+            # 时长规范化：完整支持中文时长；无有效数值则删除该键，绝不传 "" 引发 float('') 崩溃
+            if table == "time" and "时长" in payload:
+                mins = parse_duration_minutes(payload.get("时长"))
+                if mins is not None:
+                    payload["时长"] = mins
+                else:
+                    payload.pop("时长", None)
+
             if not dry:
-                platform_write(dbid, op, rid, payload)
+                write_res = platform_write(dbid, op, rid, payload)
+                if op == "add" and isinstance(write_res, str) and write_res and write_res != rid:
+                    api(cfg, "/api/sync/remap", "POST", {
+                        "table": table, "old_id": rid, "new_id": write_res
+                    })
+                    id_remap_map[(table, rid)] = write_res
+                    if table in live_cache:
+                        for r in live_cache[table]:
+                            if r.get("record_id") == rid:
+                                r["record_id"] = write_res
+                    result["remapped"].append({"table": table, "old_id": rid, "new_id": write_res})
                 api(cfg, "/api/sync/ack", "POST", {"ids": [item["id"]]})
                 result["acked"].append(item["id"])
             result["written"] += 1
         except Exception as e:
-            msg=str(e)
+            msg = str(e)
             # 平台记录已不存在（之前删过但没ack）：更新/删除它无意义，视为完成并ack，避免永久卡队
-            if op in ("update","delete") and "record not found" in msg.lower():
+            if op in ("update", "delete") and "record not found" in msg.lower():
                 if not dry:
                     api(cfg, "/api/sync/ack", "POST", {"ids": [item["id"]]})
                     result["acked"].append(item["id"])
                 continue
+            if not dry:
+                try:
+                    api(cfg, "/api/sync/fail", "POST", {"id": item["id"], "error": msg[:500]})
+                except Exception:
+                    pass
             result["errors"].append(f"{table}/{op}/{rid}: {e}")
     return result
 

@@ -35,6 +35,30 @@ TABLES = {
 }
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
+# 平台 subtask 表已失效时的自托管完整业务 Schema（与 server.js 启动迁移保持一致）
+DEFAULT_SUBTASK_SCHEMA = {
+    "properties": [
+        {"name": "子项名称", "type": "text"},
+        {"name": "状态", "type": "select", "config": {"options": [
+            {"id": "st_todo", "text": "待办", "style": 18},
+            {"id": "st_doing", "text": "进行中", "style": 20},
+            {"id": "st_done", "text": "已完成", "style": 26},
+        ]}},
+        {"name": "优先级", "type": "select", "config": {"options": [
+            {"id": "st_p0", "text": "P0", "style": 14},
+            {"id": "st_p1", "text": "P1", "style": 2},
+            {"id": "st_p2", "text": "P2", "style": 16},
+        ]}},
+        {"name": "计划日", "type": "date"},
+        {"name": "到期日", "type": "date"},
+        {"name": "负责人", "type": "text"},
+        {"name": "排序", "type": "number"},
+        {"name": "备注", "type": "text"},
+        {"name": "父任务ID", "type": "text"},
+        {"name": "父任务名称", "type": "text"},
+    ]
+}
+
 
 def q(name):
     """引用列名（中文列必须加双引号）。"""
@@ -236,13 +260,19 @@ def main():
     for table, (fname, _) in TABLES.items():
         info = manifest["tables"].get(table, {})
         if info.get("status") != "ok":
-            # 失效表建空壳，保留占位与 schema
-            conn.execute(
-                f'CREATE TABLE IF NOT EXISTS {q(table)} '
-                '(record_id TEXT PRIMARY KEY, "_placeholder" TEXT, '
-                '"_origin" TEXT DEFAULT "workbuddy", '
-                '"_sync_status" TEXT DEFAULT "synced", "_content_hash" TEXT)'
-            )
+            if table == "subtask":
+                create_business_table(conn, "subtask", DEFAULT_SUBTASK_SCHEMA, [])
+                store_field_meta(conn, "subtask", DEFAULT_SUBTASK_SCHEMA)
+                print("[subtask] 平台表失效，已按完整自托管 schema 建表")
+            else:
+                # 其余失效表建占位表，同时保留完整元数据列
+                conn.execute(
+                    f'CREATE TABLE IF NOT EXISTS {q(table)} '
+                    '(record_id TEXT PRIMARY KEY, "_placeholder" TEXT, '
+                    '"_created_at" TEXT, "_updated_at" TEXT, '
+                    '"_origin" TEXT DEFAULT "workbuddy", '
+                    '"_sync_status" TEXT DEFAULT "synced", "_content_hash" TEXT)'
+                )
             continue
         payload = exports[table]
         n = create_business_table(conn, table, payload["schema"], payload["rows"])

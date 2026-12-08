@@ -1111,7 +1111,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
       <span class="cal-lg" data-page-node-id="calLg3"><i class="lg-dot" style="background:#7fa8a4" data-page-node-id="calLgD3"></i>P2</span>
       <span class="cal-lg cal-lg-tip" data-page-node-id="calLg4">拖动事项可改期 · 点击事项可改状态 · 点日期数字或「+N 项」看当天全部</span>
     </div>
-    <div class="cal-grid-wrap" data-page-node-id="calWrap1">
+    <div class="cal-grid-wrap" id="calWrap" data-page-node-id="calWrap1">
       <div class="cal-week-head" data-page-node-id="calWeekHead1">
         <span data-page-node-id="calWh1">周一</span><span data-page-node-id="calWh2">周二</span><span data-page-node-id="calWh3">周三</span><span data-page-node-id="calWh4">周四</span><span data-page-node-id="calWh5">周五</span><span class="wknd" data-page-node-id="calWh6">周六</span><span class="wknd" data-page-node-id="calWh7">周日</span>
       </div>
@@ -1619,7 +1619,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
   /* 天维度：任务归属日 = 计划日，缺省回落到到期日 */
   function taskDay(t){ var pd = dateKey(t['计划日']); if (pd) return pd; return dateKey(t['到期日']); }
   function taskOnDay(t, day){ var d = taskDay(t); return !!d && d === day; }
-  function isOverdueTask(t){ var d = taskDay(t); return t['状态'] !== '已完成' && !!d && d < todayKey(); }
+  function isOverdueTask(t){ var due = dateKey(t['到期日']); var d = due || dateKey(t['计划日']); return t['状态'] !== '已完成' && !!d && d < todayKey(); }
   function isDueTodayTask(t){ return t['状态'] !== '已完成' && taskDay(t) === todayKey(); }
   function unfinishedBefore(day){ return state.tasks.filter(function(t){ var d = taskDay(t); return t['状态'] !== '已完成' && !!d && d < day; }); }
   function prevReviewOf(day){ var c = state.reviews.filter(function(r){ var d = dateKey(r['日期']); return d && d < day; }).sort(function(a,b){ return dateKey(b['日期']).localeCompare(dateKey(a['日期'])); }); return c[0] || null; }
@@ -2447,8 +2447,12 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     var ws=weekStartOf(calWeekAnchor), days=[];
     for(var i=0;i<7;i++) days.push(addDays(ws,i));
     var tk=todayKey();
-    // 标题
-    $('calTitle').textContent=days[0].slice(0,4)+'年'+parseInt(days[0].slice(5,7),10)+'月 第'+days[0].slice(8)+'日–'+parseInt(days[4].slice(8),10)+'日';
+    // 标题：显示完整周一至周日（跨月/跨年时一并展示结束月）
+    var y0=days[0].slice(0,4), m0=parseInt(days[0].slice(5,7),10), d0=days[0].slice(8);
+    var y6=days[6].slice(0,4), m6=parseInt(days[6].slice(5,7),10), d6=days[6].slice(8);
+    $('calTitle').textContent = (y0===y6 && m0===m6)
+      ? (y0+'年'+m0+'月 第'+d0+'日–'+d6+'日')
+      : (y0+'年'+m0+'月'+parseInt(d0,10)+'日 – '+(y0===y6?'':(y6+'年'))+m6+'月'+parseInt(d6,10)+'日');
     // 表头
     var hh='<div class="cw-h">事项</div>';
     days.forEach(function(dk){ hh+='<div class="cw-h'+(dk===tk?' today':'')+'"><span class="cw-hd">'+parseInt(dk.slice(8),10)+'</span>周'+['一','二','三','四','五','六','日'][days.indexOf(dk)]+'</div>'; });
@@ -2678,7 +2682,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
       var days = {};
       weeks[wk].forEach(function(t){ var d = taskDay(t) || '无日期'; (days[d]=days[d]||[]).push(t); });
       Object.keys(days).sort().forEach(function(d){
-        var dl = document.createElement('div'); dl.className='tl-day'; dl.textContent = fmtDate(d) + ' · 星期' + weekdayOf(d); wkEl.appendChild(dl);
+        var dl = document.createElement('div'); dl.className='tl-day'; dl.textContent = (d === '无日期') ? '无日期' : (fmtDate(d) + ' · 星期' + weekdayOf(d)); wkEl.appendChild(dl);
         days[d].forEach(function(t){
           var it = document.createElement('div'); it.className='tl-item';
           var n = twoLine(t, 'ti-name');
@@ -2730,7 +2734,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if (!ONLINE) return;
     var now = new Date();
     var props = { '日期': { date: todayKey() }, '时间': { text: pad(now.getHours())+':'+pad(now.getMinutes()) }, '模块': { select: module }, '动作': { select: action }, '对象': { text: object }, '详情': { text: detail } };
-    sdkAddRecord(DB_LOG, props).then(function(){ state.logs.push(Object.assign({ _id:'local' }, props)); }).catch(function(){});
+    sdkAddRecord(DB_LOG, props).then(function(){ state.logs.push(Object.assign({ _id:'local' }, (typeof unwrapProps==='function'?unwrapProps(props):props))); }).catch(function(){});
   }
   function emptyEl(text){ var d = document.createElement('div'); d.className='empty'; d.innerHTML = '<svg><path d="M20 6L9 17l-5-5"/></svg>'; d.appendChild(document.createTextNode(text)); return d; }
 
@@ -3365,7 +3369,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
         var props = { '阶段名称': { text: v.name.trim() }, '目标说明': { text: v.desc.trim() }, '状态': { select: v.status||'未开始' }, '进度': { number: parseInt(v.pct,10)||0 } };
         if (v.due) props['截止日期'] = { date: v.due };
         btn.disabled = true;
-        sdkUpdateRecord(DB_MILESTONE, rec._id, props).then(function(){ addLog('复盘', '更新', v.name.trim(), '编辑阶段'); toast('阶段已更新'); closeModal(); return reloadAndRefresh(); }).catch(function(){ toast('保存失败，请重试', true); }).finally(function(){ btn.disabled = false; });
+        sdkUpdateRecord(DB_MILESTONE, rec._id, props).then(function(){ addLog('阶段', '更新', v.name.trim(), '编辑阶段'); toast('阶段已更新'); closeModal(); return reloadAndRefresh(); }).catch(function(){ toast('保存失败，请重试', true); }).finally(function(){ btn.disabled = false; });
       });
     }
   }
@@ -3500,8 +3504,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
       'Authorization':'Bearer '+(localStorage.getItem(TOKEN_KEY)||'')}, opts.headers||{});
     return fetch(API_BASE + path, opts).then(function(r){
       if(r.status===401){ localStorage.removeItem(TOKEN_KEY); wbShowLogin(); throw new Error('请先登录'); }
-      if(!r.ok) return r.json().then(function(e){throw new Error(e.detail||('HTTP '+r.status));})
-                              .catch(function(){throw new Error('HTTP '+r.status);});
+      if(!r.ok) return r.json().catch(function(){ return {}; }).then(function(e){ throw new Error((e && e.detail) || ('HTTP '+r.status)); });
       return r.json();
     });
   }
@@ -3580,21 +3583,6 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 
 
 
-  function loadPrompts(){
-    if(!$('pmIntent')) return;
-    wbApi('/prompts').then(function(p){
-      $('pmIntent').value=p.intent.content||'';
-      $('pmQa').value=p.qa.content||'';
-      $('pmIntentMeta').textContent=p.intent.custom?('已自定义 · '+(p.intent.updated_at||'').slice(0,16).replace('T',' ')):'使用默认';
-      $('pmQaMeta').textContent=p.qa.custom?('已自定义 · '+(p.qa.updated_at||'').slice(0,16).replace('T',' ')):'使用默认';
-      $('pmSaved').textContent='只有一段系统提示词；意图判断/开工/收工/记录的能力都在技能库里';
-    }).catch(function(e){ $('pmSaved').textContent='读取失败：'+e.message; });
-  }
-  function pmFlash(text,bad){
-    var m=$('pmMsg'); if(!m) return;
-    m.textContent=text; m.style.color=bad?'var(--terra)':'var(--sage)';
-  }
-
   var PM_KEYS=[['system','⭐ 系统提示词（唯一）','潮汐助理的总纲：怎么听懂你、去哪张表、信息不全怎么办、回执怎么写。具体能力规则都在下方「技能库」的各个 Skill 里，这里只写总纲，不要重复技能细节。改这里保存即生效。']];
   var pmCur='system', pmData={};
   function pmSelect(k){
@@ -3613,7 +3601,8 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     $('pmDesc').textContent=desc?desc[2]:'';
     $('pmText').value=meta.content||'';
     $('pmMeta').textContent=meta.custom?('已自定义 · '+(meta.updated_at||'').slice(0,16).replace('T',' ')):'使用默认/套件原版';
-    $('pmResetCur').style.display=meta.custom?'':'none';
+    var resetBtn=$('pmResetCur');
+    if(resetBtn) resetBtn.style.display=(k==='system' || !meta.custom)?'none':'';
     $('pmMsg').textContent='';
   }
   function loadPrompts(){
@@ -3752,30 +3741,6 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     };
 
 
-    var pmSave=$('pmSave');
-    if(pmSave) pmSave.onclick=function(){
-      pmFlash('保存中…',false);
-      wbApi('/prompts',{method:'POST',body:JSON.stringify({intent:$('pmIntent').value,qa:$('pmQa').value})})
-        .then(function(){ pmFlash('✓ 已保存，下次对话即生效。',false); loadPrompts(); })
-        .catch(function(e){ pmFlash('保存失败：'+e.message,true); });
-    };
-    Array.prototype.forEach.call(document.querySelectorAll('.pm-reset'),function(b){
-      b.onclick=function(){
-        var k=b.getAttribute('data-key');
-        if(!window.confirm('确认恢复「'+(k==='intent'?'意图识别':'问答')+'」为默认提示词？')) return;
-        wbApi('/prompts/reset',{method:'POST',body:JSON.stringify({key:k})})
-          .then(function(){ pmFlash('✓ 已恢复默认。',false); loadPrompts(); })
-          .catch(function(e){ pmFlash('恢复失败：'+e.message,true); });
-      };
-    });
-    var pmAll=$('pmResetAll');
-    if(pmAll) pmAll.onclick=function(){
-      if(!window.confirm('确认把两段提示词都恢复为默认？你做的修改会丢失。')) return;
-      wbApi('/prompts/reset',{method:'POST',body:JSON.stringify({key:'all'})})
-        .then(function(){ pmFlash('✓ 已全部恢复默认。',false); loadPrompts(); })
-        .catch(function(e){ pmFlash('恢复失败：'+e.message,true); });
-    };
-
     initAgentAdmin();
   }
 
@@ -3879,31 +3844,43 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     return out.join('');
   }
 
+  function genClientMsgId(){
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    return 'msg_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+  function refreshAfterAgentChange(){
+    if (typeof reloadAndRefresh === 'function') return reloadAndRefresh();
+    if (typeof refreshAll === 'function') refreshAll();
+  }
   // 把用户口述解析成结构化卡片（仅展示用，不写库；写库仍由后端 Agent 负责）
   function parseUserInputCard(text){
     var raw=String(text||'').trim();
     var out={title:'',fields:[]};
-    // 时间段：1330-1400 / 14:00-15:00 / 下午2点-3点
-    var seg=raw.match(/(\d{3,4}|\d{1,2}[:：]\d{2}|(?:上午|下午|晚上|中午|早上)\s*\d{1,2}点(?:半)?)\s*[-—~至到]\s*(\d{3,4}|\d{1,2}[:：]\d{2}|(?:上午|下午|晚上|中午|早上)\s*\d{1,2}点(?:半)?)/);
+    // 严格校验时钟范围（避免把年份 2026 当成时间）
+    var clk='(?:(?:[01]\\d|2[0-3])[0-5]\\d|(?:[01]?\\d|2[0-3])[:：][0-5]\\d|(?:上午|下午|晚上|中午|早上)\\s*\\d{1,2}点(?:半)?)';
+    var segRe=new RegExp('(?:^|[^\\d])('+clk+')\\s*[-—~至到]\\s*('+clk+')(?=[^\\d]|$)');
+    var seg=raw.match(segRe);
     if(seg){
       out.fields.push(['时间',seg[1]+'–'+seg[2]]);
-      out.title=raw.replace(seg[0],'').trim();
+      out.title=raw.replace(seg[0],' ').trim();
     }
-    // 单个时间点
+    // 单个时间点（不把年份/编号误判为时间）
     if(!seg){
-      var clock=raw.match(/(\d{3,4}|\d{1,2}[:：]\d{2})/);
+      var singleClkRe=/(?:^|[^\d])((?:[01]\d|2[0-3])[0-5]\d|(?:[01]?\d|2[0-3])[:：][0-5]\d)(?=[^\d年]|$)/;
+      var clock=raw.match(singleClkRe);
       if(clock){ out.fields.push(['时间',clock[1]]); }
     }
-    // 优先级
-    var pri=raw.match(/P\s*([012])\s*级?/i) || raw.match(/(P0|P1|P2)/i);
-    if(pri) out.fields.push(['优先级',(pri[1]||pri[0]).toUpperCase()]);
+    // 优先级（显示 P0/P1/P2）
+    var pri=raw.match(/P\s*([012])\s*级?/i);
+    if(pri) out.fields.push(['优先级','P'+pri[1]]);
     // 日期
     var dt=raw.match(/(\d{1,2}月\d{1,2}[日号]?|\d{4}-\d{1,2}-\d{1,2}|今天|明天|后天|下?周[一二三四五六日])/);
     if(dt) out.fields.push(['日期',dt[1]]);
     // 关键词→类型
+    var hasValidClock = !!(seg || /(?:^|[^\d])(?:(?:[01]\d|2[0-3])[0-5]\d|(?:[01]?\d|2[0-3])[:：][0-5]\d)(?=[^\d年]|$)/.test(raw));
     if(/计划|要|安排|准备|待办/.test(raw)) out.fields.push(['去向','任务表']);
     else if(/思考|想法|观点|疑问|为什么|是不是/.test(raw)) out.fields.push(['去向','收集箱']);
-    else if(/做完|完成了|刚才|已|做了|\d{3,4}/.test(raw)) out.fields.push(['去向','时间记录']);
+    else if(/做完|完成了|刚才|已|做了/.test(raw) || hasValidClock) out.fields.push(['去向','时间记录']);
     // 标题兜底：去掉前缀
     if(!out.title){
       out.title=raw.replace(/^(记一下|记录一下|加个任务|今天的计划是|今日计划|今天计划|我的思考|我的想法|思考|想法)\s*[：:]?/,'').trim();
@@ -3923,28 +3900,55 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     h+='<div class="usc-raw">'+escHtml(text)+'</div></div>';
     return h;
   }
+  function renderToolConfirmCard(r){
+    var box=$('agentThread'); if(!box) return;
+    var wrap=document.createElement('div'); wrap.className='skill-preview';
+    var h=document.createElement('h4'); h.textContent=r.reply||'高危操作确认';
+    var d=document.createElement('div'); d.className='sp-desc';
+    var pv=r.preview||{};
+    d.textContent=Object.keys(pv).map(function(k){ return k+': '+pv[k]; }).join(' · ');
+    var acts=document.createElement('div'); acts.className='sp-actions';
+    var ok=document.createElement('button'); ok.className='sp-ok'; ok.textContent='确认执行';
+    var cancel=document.createElement('button'); cancel.className='sp-cancel'; cancel.textContent='取消';
+    acts.appendChild(cancel); acts.appendChild(ok);
+    wrap.appendChild(h); wrap.appendChild(d); wrap.appendChild(acts);
+    box.appendChild(wrap); box.scrollTop=box.scrollHeight;
+    cancel.onclick=function(){
+      h.textContent='（已取消）'+h.textContent; ok.disabled=true; cancel.disabled=true;
+      agentState.history.push({role:'ai',text:'（已取消高危操作）',ts:Date.now()}); saveAgentHistory();
+    };
+    ok.onclick=function(){
+      ok.disabled=true; cancel.disabled=true;
+      wbApi('/agent/chat',{method:'POST',body:JSON.stringify({
+        message:'确认执行',preset_intent:'tool',slots:{tool_call:r.data.confirm_call},client_msg_id:genClientMsgId()
+      })}).then(function(res){
+        h.textContent='✓ 已执行'; acts.innerHTML='';
+        agentBubble('ai', mdToHtml(res.reply||'已执行'), res);
+        refreshAfterAgentChange();
+      }).catch(function(e){ ok.disabled=false; cancel.disabled=false; toast(e.message,true); });
+    };
+  }
   function agentBubble(role, html, meta){
     var box=$('agentThread'); if(!box) return;
     var d=document.createElement('div');
     d.className='agent-bubble '+role;
     d.innerHTML=html;
+    // 单一撤销按钮：一次撤销全部 audit_ids，撤销后刷新全量数据
     if(meta && meta.undoable && meta.audit_ids && meta.audit_ids.length){
-      var b=document.createElement('button'); b.className='undo'; b.textContent='撤销';
+      var trace=document.createElement('div'); trace.className='tool-trace';
+      var b=document.createElement('button'); b.className='tt-undo'; b.textContent='撤销';
+      var ids=meta.audit_ids.slice();
       b.onclick=function(){
-        wbApi('/agent/undo',{method:'POST',body:JSON.stringify({audit_id:meta.audit_ids[0]})})
-          .then(function(){ b.textContent='已撤销'; b.disabled=true; if(typeof refreshAll==='function') refreshAll(); })
-          .catch(function(e){ toast(e.message,true); });
+        b.disabled=true;
+        var payload = ids.length > 1 ? {audit_ids: ids} : {audit_id: ids[0]};
+        wbApi('/agent/undo',{method:'POST',body:JSON.stringify(payload)})
+          .then(function(){ b.textContent='已撤销'; refreshAfterAgentChange(); })
+          .catch(function(e){ b.disabled=false; toast(e.message,true); });
       };
-      d.appendChild(b);
+      trace.appendChild(b);
+      d.appendChild(trace);
     }
     var emp=$('agentEmpty'); if(emp) emp.style.display='none';
-    var tu=d.querySelector('.tt-undo');
-    if(tu) tu.onclick=function(){
-      tu.disabled=true;
-      wbApi('/agent/undo',{method:'POST',body:JSON.stringify({audit_id:tu.getAttribute('data-audit')})})
-        .then(function(){ tu.textContent='已撤销'; if(typeof refreshAll==='function') refreshAll(); })
-        .catch(function(e){ tu.disabled=false; toast(e.message,true); });
-    };
     box.appendChild(d); box.scrollTop=box.scrollHeight;
   }
   function agentTyping(on){
@@ -3969,7 +3973,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     inp.style.height='auto';
     inp.style.height=Math.min(inp.scrollHeight,180)+'px';
   }
-  function agentSend(text, preset){
+  function agentSend(text, preset, reuseMsgId){
     if(agentState.busy) return;
     text=String(text||'').trim(); if(!text) return;
     agentState.busy=true;
@@ -3977,26 +3981,25 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if(sendBtn) sendBtn.disabled=true;
     // 消息已发出即清空输入框（无论后续成功/失败/等待），避免重复发送
     if(inp){ inp.value=''; autoSizeAgentInput(); }
-    agentBubble('me', renderUserCard(text));
+    if(!reuseMsgId) agentBubble('me', renderUserCard(text));
     agentTyping(true);
-    agentState.history.push({role:'me',text:text,ts:Date.now()}); saveAgentHistory();
-    var body={message:text,history:agentState.history};
+    // 发送前取 history 快照，避免当前输入在后端重复出现两次
+    var histSnapshot=agentState.history.slice();
+    if(!reuseMsgId){
+      agentState.history.push({role:'me',text:text,ts:Date.now()}); saveAgentHistory();
+    }
+    var clientMsgId=reuseMsgId || genClientMsgId();
+    var body={message:text,history:histSnapshot,client_msg_id:clientMsgId};
     if(preset) body.preset_intent=preset;
-    // Agent 对话偶发网络中断：超时 + 自动重试一次
+    // 带 client_msg_id 幂等标识；写接口不再盲目自动重发，防网络抖动/超时制造双写
     function doChat(){
       var ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
-      var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 60000) : null;
+      var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 90000) : null;
       var opts={method:'POST',body:JSON.stringify(body)};
       if(ctl) opts.signal=ctl.signal;
       return wbApi('/agent/chat',opts).finally(function(){ if(timer) clearTimeout(timer); });
     }
-    return doChat().catch(function(e){
-      if(String(e&&e.message||'').indexOf('Failed to fetch')>=0 || /abort/i.test(String(e&&e.message||''))){
-        // 第一次失败多为瞬时网络抖动，重试一次
-        return doChat();
-      }
-      throw e;
-    })
+    return doChat()
       .then(function(r){
         agentTyping(false);
         if(r.need_confirm && r.intent==='create_skill' && r.preview){
@@ -4004,26 +4007,33 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
           agentState.history.push({role:'ai',text:'（已生成技能草稿，等待确认）',ts:Date.now()}); saveAgentHistory();
           return;
         }
-        var html=mdToHtml(r.reply||'');
-        // 不再显示「已调用 XX」工具标签——输出完全由提示词决定，不暴露内部动作
-        // 仅在有可撤销操作时显示一个干净的撤销按钮
-        if(r.undoable && r.audit_ids && r.audit_ids.length){
-          html+='<div class="tool-trace"><button class="tt-undo" data-audit="'+escHtml(r.audit_ids[0])+'">撤销</button></div>';
+        if(r.need_confirm && r.intent==='tool' && r.data && r.data.confirm_call){
+          renderToolConfirmCard(r);
+          agentState.history.push({role:'ai',text:(r.reply||'（等待确认高危操作）').slice(0,4000),ts:Date.now()}); saveAgentHistory();
+          return;
         }
+        var html=mdToHtml(r.reply||'');
         if(r.data && r.data.top3 && r.data.top3.length){
           html+='<div class="agent-top3">'+r.data.top3.map(function(t){
             return '<span>'+escHtml('['+(t.优先级||'')+'] '+t.任务+' · '+t.分数+'分')+'</span>';
           }).join('')+'</div>';
         }
         agentBubble('ai',html,r);
-        var hEntry={role:'ai',text:(r.reply||'').slice(0,400),ts:Date.now()};
+        var hEntry={role:'ai',text:(r.reply||'').slice(0,4000),ts:Date.now()};
         if(r.data && r.data.recent && r.data.recent.length) hEntry.recent=r.data.recent;
+        if(r.data && r.data.pending_action) hEntry.pending_action=r.data.pending_action;
         agentState.history.push(hEntry); saveAgentHistory();
-        if(r.data && r.data.created) { if(typeof refreshAll==='function') refreshAll(); }
+        if(r.data && (r.data.created || r.undoable || (r.data.tool && r.ok))) { refreshAfterAgentChange(); }
       })
       .catch(function(e){
         agentTyping(false);
-        agentBubble('ai','连接中断了（'+escHtml(e.message)+'）。我已重试过，如果还不行请再发一次，或检查网络。');
+        var box=$('agentThread');
+        var d=document.createElement('div'); d.className='agent-bubble ai';
+        d.innerHTML='连接中断了（'+escHtml(e.message)+'）。如未落库可点击重试（同条消息幂等去重）。';
+        var rb=document.createElement('button'); rb.className='tt-undo'; rb.style.marginLeft='8px'; rb.textContent='重试';
+        rb.onclick=function(){ rb.disabled=true; agentSend(text, preset, clientMsgId); };
+        d.appendChild(rb);
+        if(box){ box.appendChild(d); box.scrollTop=box.scrollHeight; }
       })
       .finally(function(){
         agentState.busy=false;
@@ -4071,7 +4081,8 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if(inp && inp.tagName==='TEXTAREA'){
       inp.addEventListener('input', autoSizeAgentInput);
       inp.addEventListener('keydown', function(e){
-        // Enter 发送；Shift+Enter 或 Ctrl/⌘+Enter 换行（浏览器默认换行，不拦截）
+        // 中文 IME 组词回车不误发；Enter 发送；Shift/Ctrl/⌘+Enter 换行
+        if(e.isComposing || e.keyCode===229) return;
         if(e.key==='Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey){
           e.preventDefault(); agentSend(inp.value);
         }
@@ -4246,7 +4257,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if (subTotal){
       res.okMsg = '任务已保存（含 ' + subTotal + ' 个子项）';
       res.after = function(created){
-        var newId = (created && (created.recordId || created._id || created.id)) || '';
+        var newId = (created && (created.record_id || created.recordId || created._id || created.id)) || '';
         return rows.reduce(function(chain, row){
           return chain.then(function(){
             var sp = { '子项名称': { text: row.nm }, '状态': { select: '待办' }, '优先级': { select: row.prio }, '排序': { number: row.ord }, '父任务名称': { text: name } };
@@ -4301,7 +4312,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 
   /* ========== 数据变更订阅 ========== */
   function subscribeUpdates(){
-    if (!db || typeof db.onUpdated !== 'function') return;
+    if (typeof db === 'undefined' || !db || typeof db.onUpdated !== 'function') return;
     var timer = null;
     db.onUpdated(function(payload){
       var ids = (payload && payload.databaseIds) || [];

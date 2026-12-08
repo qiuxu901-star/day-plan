@@ -14,13 +14,12 @@ OUT.parent.mkdir(parents=True, exist_ok=True)
 
 html = SRC.read_text(encoding="utf-8")
 
-# ① 删除 inject.js 注入脚本（含所在行的 data-page-node-id 属性）
+# ① 删除 inject.js 注入脚本（兼容任意 data-page-node-id 属性，并断言移除干净）
 n_inject = html.count('src="/page/page_comm/inject.js"')
 html = re.sub(
-    r'<head data-page-node-id="CMOpwAn0rkYMuLheSHF4kl">'
-    r'<script data-page-node-id="GPJZGQe3lUIBjZqwFMxNbb" '
-    r'src="/page/page_comm/inject.js"></script>',
-    '<head>', html, count=1)
+    r'<script[^>]*src="/page/page_comm/inject\.js"[^>]*></script>',
+    '', html)
+assert 'inject.js' not in html, "inject.js 未能完全移除，请检查源文件"
 
 # ② 替换 SDK 探测 + 5 个函数（从 `/* ========== SDK 探测` 到 sdkGetSchema 结束）
 start_marker = "  /* ========== SDK 探测 ========== */"
@@ -30,6 +29,7 @@ end = html.index(end_marker, start)
 old_block = html[start:end]
 
 new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务函数签名不变） ========== */
+  var db = null;
   var API_BASE = '/workboard/api';
   var TOKEN_KEY = 'wb_token';
 
@@ -37,10 +37,17 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
     'bxluDICB3pU5oFPbnX4IAl':'task', 'AQ579PfPM4ahM3cAPQZVja':'review',
     'UQdz6a0OwZjymOgVNqXgRE':'milestone', '76VzPEVzq4WsgsVTVLoOZ7':'time',
     'm3kxJh6pHA7YRnIJoL9EjR':'week', 'Hs1rMXbiT6UUstrSFLoz6T':'log',
-    '0j8YUMJbgCi635FVgC6LjL':'inbox', 'SP2n6UsLiB4GqA7GWUZeKW':'subtask'
+    '0j8YUMJbgCi635FVgC6LjL':'inbox',
+    'SP2n6UsLiB4GqA7GWUZeWK':'subtask', 'SP2n6UsLiB4GqA7GWUZeKW':'subtask'
   };
   var ONLINE = false;
   var SCHEMA_CACHE = {};
+
+  function resolveTable(dbId){
+    var table = DB2TABLE[dbId];
+    if (!table) throw new Error('未知数据表 ID: ' + dbId);
+    return table;
+  }
 
   function api(path, opts){
     opts = opts || {};
@@ -54,9 +61,9 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
         wbShowLogin();
         throw new Error('请先登录');
       }
-      if (!r.ok) return r.json().then(function(e){
-        throw new Error(e.detail || ('HTTP ' + r.status));
-      }).catch(function(){ throw new Error('HTTP ' + r.status); });
+      if (!r.ok) return r.json().catch(function(){ return {}; }).then(function(e){
+        throw new Error((e && e.detail) || ('HTTP ' + r.status));
+      });
       return r.json();
     });
   }
@@ -86,7 +93,8 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
 
   /* 以下五个函数签名与原平台 SDK 完全一致，业务代码零改动 */
   function queryPage(dbId, cursor){
-    var table = DB2TABLE[dbId] || 'log';
+    var table;
+    try { table = resolveTable(dbId); } catch(e) { return Promise.reject(e); }
     var page = 1;
     if (cursor) {
       var m = String(cursor).match(/page=(\d+)/);
@@ -99,22 +107,26 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
       });
   }
   function sdkAddRecord(dbId, props){
-    var table = DB2TABLE[dbId] || 'log';
+    var table;
+    try { table = resolveTable(dbId); } catch(e) { return Promise.reject(e); }
     return api('/v1/' + table, {method:'POST',
       body: JSON.stringify(unwrapProps(props))});
   }
   function sdkUpdateRecord(dbId, rid, props){
-    var table = DB2TABLE[dbId] || 'log';
+    var table;
+    try { table = resolveTable(dbId); } catch(e) { return Promise.reject(e); }
     return api('/v1/' + table + '/' + encodeURIComponent(rid),
       {method:'PATCH', body: JSON.stringify(unwrapProps(props))});
   }
   function sdkDeleteRecord(dbId, rid){
-    var table = DB2TABLE[dbId] || 'log';
+    var table;
+    try { table = resolveTable(dbId); } catch(e) { return Promise.reject(e); }
     return api('/v1/' + table + '/' + encodeURIComponent(rid),
       {method:'DELETE'});
   }
   function sdkGetSchema(dbId){
-    var table = DB2TABLE[dbId] || 'log';
+    var table;
+    try { table = resolveTable(dbId); } catch(e) { return Promise.reject(e); }
     if (SCHEMA_CACHE[table]) return Promise.resolve(SCHEMA_CACHE[table]);
     return api('/v1/meta/tables').then(function(all){
       var s = all[table] || {properties:[]};
@@ -141,7 +153,7 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
       fetch(API_BASE + '/auth/login', {method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({password:pwd})})
-      .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error('密码错误')); })
+      .then(function(r){ return r.ok ? r.json() : r.json().catch(function(){return {};}).then(function(e){ throw new Error((e&&e.detail)||'密码错误'); }); })
       .then(function(data){
         localStorage.setItem(TOKEN_KEY, data.token);
         d.remove();
@@ -158,17 +170,13 @@ new_block = r'''  /* ========== 自托管数据层（替换平台 SDK，业务�
   }
 
   function wbBoot(){
-    if (!localStorage.getItem(TOKEN_KEY)) { wbShowLogin(); return; }
-    api('/healthz').then(function(){ ONLINE = true; })
-      .catch(function(){ ONLINE = false; wbShowLogin(); });
+    if (!localStorage.getItem(TOKEN_KEY)) { wbShowLogin(); return Promise.resolve(false); }
+    return api('/v1/stats').then(function(){ ONLINE = true; return true; })
+      .catch(function(){ ONLINE = false; wbShowLogin(); return false; });
   }
   function wbStart(){
-    wbBoot(); // 无 token 时弹登录；有 token 时异步探活
-    var waited = 0;
-    var t = setInterval(function(){
-      waited++;
-      if (ONLINE || waited > 30) { clearInterval(t); init(); }
-    }, 100);
+    if (!localStorage.getItem(TOKEN_KEY)) { wbShowLogin(); return; }
+    wbBoot().then(function(ok){ if (ok) init(); });
   }
 '''
 html = html[:start] + new_block + html[end:]
@@ -192,4 +200,4 @@ else:
 OUT.write_text(html, encoding="utf-8")
 print(f"inject.js 移除: {n_inject} 处")
 print(f"SDK 区段替换: {len(old_block)} -> {len(new_block)} 字符")
-print(f"输出: {OUT} ({len(html)} 字节)")
+print(f"输出: {OUT} ({len(html.encode('utf-8'))} 字节 / {len(html)} 字符)")

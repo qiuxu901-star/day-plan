@@ -7,6 +7,7 @@ Type=simple
 User=admin
 Group=admin
 WorkingDirectory=/home/admin/workboard
+Environment=TZ=Asia/Shanghai
 EnvironmentFile=/home/admin/workboard/config/workboard.env
 ExecStart=/usr/local/node22/bin/node /home/admin/workboard/server.js
 Restart=always
