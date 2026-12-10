@@ -236,6 +236,14 @@ function startMockAI(port) {
           });
         } else if (userText.includes('我今天把周报完成了吗') || userText.includes('QA异常降级测试')) {
           content = JSON.stringify({ intent: 'qa', confidence: 0.95, slots: { question: userText }, reason: 'qa' });
+        } else if (userText.includes('长历史无损验证')) {
+          content = JSON.stringify({ intent: 'qa', confidence: 0.95, slots: { question: userText }, reason: 'long history check' });
+        } else if (userText.includes('无损时间记录测试')) {
+          content = JSON.stringify({
+            intent: 'record', confidence: 0.96,
+            slots: { target: 'time', items: [{ title: '轻舟项目调试', '备注': '同步定位定级漂移根因', '参与者': '小王', date: '2026-12-10', '开始时间': '13:30', '结束时间': '16:00' }] },
+            reason: 'lossless time test'
+          });
         } else if (userText.includes('明天要把方案完成')) {
           content = JSON.stringify({
             intent: 'record', confidence: 0.95,
@@ -925,6 +933,76 @@ async function main() {
       assert.strictEqual(encGet.status, 200);
     });
 
+    await test('无损输入保护(后端): 跨表字段不静默丢弃 + 保留 user_message + 长历史不被 500 字截断', async () => {
+      // 1) time 表传入 title/备注/参与者/date，全部无损落入 事项 与 日期，不丢任何文字
+      const rawTimeMsg = '1330-1600 无损时间记录测试：轻舟项目调试，同步定位定级漂移根因，和小王一起';
+      const rTime = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr,
+        body: { message: rawTimeMsg, history: [] }
+      });
+      assert.strictEqual(rTime.status, 200);
+      assert(rTime.json.data && rTime.json.data.created && rTime.json.data.created.length === 1);
+      const tSaved = rTime.json.data.created[0];
+      const tRow = await reqJson(apiBase, '/api/v1/time/' + tSaved.record_id, { headers: authHdr });
+      assert.strictEqual(tRow.status, 200);
+      assert(String(tRow.json['事项']).includes('轻舟项目调试'), 'time 丢了 title 主内容: ' + tRow.json['事项']);
+      assert(String(tRow.json['事项']).includes('同步定位定级漂移根因'), 'time 丢了备注细节: ' + tRow.json['事项']);
+      assert(String(tRow.json['事项']).includes('参与者：小王'), 'time 丢了额外字段: ' + tRow.json['事项']);
+      assert.strictEqual(tRow.json['日期'], '2026-12-10T00:00:00Z', 'time 丢了 date 别名');
+      assert.strictEqual(tRow.json['时长'], 150);
+
+      // 2) task 表传入非表列额外字段（详情/背景），无损并入 备注
+      const rTask = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr,
+        body: {
+          message: '整理方案细节',
+          preset_intent: 'record',
+          slots: { target: 'task', items: [{ '内容': '定级漂移解决方案', '详情': '需覆盖历史数据与新规则边界', '背景': '周会重点跟进' }] }
+        }
+      });
+      assert.strictEqual(rTask.status, 200);
+      const tkRow = await reqJson(apiBase, '/api/v1/task/' + rTask.json.data.created[0].record_id, { headers: authHdr });
+      assert.strictEqual(tkRow.json['任务名称'], '定级漂移解决方案');
+      assert(String(tkRow.json['备注'] || '').includes('需覆盖历史数据与新规则边界'), 'task 丢了详情: ' + tkRow.json['备注']);
+      assert(String(tkRow.json['备注'] || '').includes('背景：周会重点跟进'), 'task 丢了背景: ' + tkRow.json['备注']);
+
+      // 3) inbox 表传入 任务名称/备注，无损并入 内容
+      const rInbox = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr,
+        body: {
+          message: '一个思考',
+          preset_intent: 'record',
+          slots: { target: 'inbox', items: [{ '任务名称': '关于提示词边界的思考', '备注': '不要把业务规则硬编码进前端' }] }
+        }
+      });
+      assert.strictEqual(rInbox.status, 200);
+      const ibRow = await reqJson(apiBase, '/api/v1/inbox/' + rInbox.json.data.created[0].record_id, { headers: authHdr });
+      assert(String(ibRow.json['内容'] || '').includes('关于提示词边界的思考'), 'inbox 丢了主内容: ' + ibRow.json['内容']);
+      assert(String(ibRow.json['内容'] || '').includes('不要把业务规则硬编码进前端'), 'inbox 丢了备注: ' + ibRow.json['内容']);
+
+      // 4) 审计日志留存真实 user_message（不再为空串）
+      const auditDb = new DatabaseSync(dbPath, { readOnly: true });
+      const aud = auditDb.prepare("SELECT detail FROM audit_log WHERE action='agent_record' AND record_id=? ORDER BY id DESC LIMIT 1").get(tSaved.record_id);
+      auditDb.close();
+      assert(aud && JSON.parse(aud.detail).user_message === rawTimeMsg, 'audit_log 未保留原始 user_message');
+
+      // 5) 多轮长历史（>1500字）不被 500 字硬截断
+      const tailMarker = 'TAIL_MARKER_1500_MUST_SURVIVE';
+      const longMsg = '前面是一段很长的项目背景描述：' + 'A'.repeat(1400) + tailMarker;
+      const beforeReqCount = mockAi.recordedRequests.length;
+      const rLong = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr,
+        body: { message: '请基于上文做长历史无损验证', history: [{ role: 'me', text: longMsg }] }
+      });
+      assert.strictEqual(rLong.status, 200);
+      const newReqs = mockAi.recordedRequests.slice(beforeReqCount);
+      assert(newReqs.length >= 2, '应触发意图识别与问答两次 AI 请求');
+      const intentReqText = ((newReqs[0].body && newReqs[0].body.messages) || []).map(m => m.content).join('\n');
+      const qaReqText = ((newReqs[1].body && newReqs[1].body.messages) || []).map(m => m.content).join('\n');
+      assert(intentReqText.includes(tailMarker), 'classifyIntent 仍截断了长历史尾部');
+      assert(qaReqText.includes(tailMarker), 'historyToMessages 仍截断了长历史尾部');
+    });
+
     // ==================== 前端 JSDOM 交互回归测试 ====================
 
     await test('前端 JSDOM: P0-02(subtask路由+父ID) / P0-06(不双发+client_msg_id) / P1-06(单撤销按钮全撤) / P2-01..05', async () => {
@@ -1053,17 +1131,22 @@ async function main() {
       await new Promise(r => setTimeout(r, 150));
       assert.strictEqual(calls.filter(c => c.url.includes('/api/agent/chat')).length, 1, 'agentSend 仍盲目自动重发');
       assert(chatBodyLast && typeof chatBodyLast.client_msg_id === 'string' && chatBodyLast.client_msg_id.length >= 8, '缺少 client_msg_id');
-      // P2-04: parseUserInputCard 卡片正确显示 P0 且不把 2026 当时间
+      // 无损原文渲染：用户输入原样完整展示，不转化、不删词、不误判 2026 为时间
       const userCardText = d.querySelector('.user-struct-card').textContent;
-      assert(userCardText.includes('P0'), '优先级卡片未显示 P0: ' + userCardText);
+      assert.strictEqual(userCardText, 'P0 2026年规划评审', '用户气泡未原样保留输入: ' + userCardText);
       assert(!userCardText.includes('时间 2026'), '年份 2026 被误判为时间: ' + userCardText);
+      assert.strictEqual(d.querySelectorAll('.user-struct-card .usc-field').length, 0, '不应擅自附加猜测字段标签');
 
-      // 正常发送：检查历史不重复当前消息、单撤销按钮、4000 字不截断 400、撤销传 audit_ids 数组并 reload
-      inp.value = '正常多条测试';
+      // 正常发送（超 100 字多时段多行输入）：验证 100% 原样完整展示不截断、不重复 history、单撤销按钮、撤销传 audit_ids 数组
+      const longUserMsg = '1200-1330 休息\n1330-1600 三件事并行：调试轻舟的项目、提示词lab的方案、梳理对定级漂移问题的解决放哪，还要保留结尾完整标记END_LOSSLESS_CHECK';
+      inp.value = longUserMsg;
       const prevTaskLoads = calls.filter(c => c.url.includes('/v1/task?')).length;
       d.getElementById('agentForm').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
       await new Promise(r => setTimeout(r, 200));
-      assert(chatBodyLast.history.every(h => h.text !== '正常多条测试'), '发送时 history 重复包含了当前消息');
+      const meCards = d.querySelectorAll('.agent-bubble.me .user-struct-card');
+      const lastMeCard = meCards[meCards.length - 1];
+      assert.strictEqual(lastMeCard.textContent, longUserMsg, '长多时段输入被截断或改写: ' + lastMeCard.textContent);
+      assert(chatBodyLast.history.every(h => h.text !== longUserMsg), '发送时 history 重复包含了当前消息');
       const savedHist = JSON.parse(dom.window.localStorage.getItem('wb_agent_history_v1') || '[]');
       const lastAiHist = savedHist[savedHist.length - 1];
       assert(lastAiHist.text.length === 1200, '历史回复仍被 400 字截断: ' + lastAiHist.text.length);

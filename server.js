@@ -1111,6 +1111,7 @@ const DEFAULT_INTENT = `你是「潮汐助理」的意图分类器。只输出�
 - record：用户口述要新增/修改任务、时间记录、复盘、收集箱。slots={"target":"task|time|inbox|review","items":[{"中文字段名":"值"}]}。
   【拆条规则·重要】① 一句话里若有多个时间段（如「1440-1500 做A，1500-1600 做B，1600-1700 做C」）或多个序号/分号并列的事项，必须拆成多个 item，每个时间段/序号一条，时间写进对应字段。② 单一事项只用一个 item，把该事项的所有信息（名称/时间/备注）放进同一个 item。③ 判断标准：有几件独立的事就几条 item；不要把多件时段不同的事压成一条。
   【字段要求】中文白名单：task 用 任务名称/状态/优先级/到期日/计划日/备注/事项类型/负责人/事项二/计划时段/开始时间/计划时间/实际时段；time 用 事项/日期/时长/分类/开始时间/结束时间；inbox 用 内容/类型/标签/来源/记录日期。绝不用 title/date/time/person 等英文键。「1440」这类时间转 24 小时 HH:MM（1440→14:40）。"今天/明天"原样填入日期字段交给代码换算。
+  【原文保真】抽取字段值时必须完整保留用户原话中的所有关键信息、细节、并列项与限定条件，禁止擅自缩写、省略或改写。
 - start：仅当用户想「查看」今天重点时用——开工、今天重点、TOP3、今天该做什么、现在最重要的事；或「今日计划？」这种询问。slots={"date":"YYYY-MM-DD"}。注意：「今日计划：+具体内容」是 record 不是 start。
 - wrap：收工、复盘、今天完成了什么、计划和实际差多少。slots={"date":"YYYY-MM-DD"}
 - qa：基于已有记录提问。slots={"question":"原话"}
@@ -1419,11 +1420,10 @@ function renderWrap(r, style){
   return s;
 }
 
-// 把 LLM 槽位安全落地：白名单 → 枚举归一 → 必填校验
-function agentRecord(slots){
+// 把 LLM 槽位无损落地：按目标表精确映射字段 + 额外信息自动归并（不静默丢弃）+ 回读真实落库快照
+function agentRecord(slots, rawMessage){
   // 潮汐 Agent 对数据拥有最大权限：只受"表真实存在"这一物理边界约束，
-  // 不再有字段白名单、枚举强制、必填拦截、默认值硬塞 —— 写什么由 Agent 决定。
-  // Agent 可能用中文表名表达，映射到真实表；"最大权限"下只做名称翻译，不改它的判断
+  // 且保证用户输入的任何有效信息都不会因跨表字段名差异而被静默丢弃。
   const TABLE_NAME_CN={任务:'task',任务表:'task',时间:'time',时间记录:'time',收集:'inbox',收集箱:'inbox',
     复盘:'review',周计划:'week',阶段:'milestone',日志:'log',留痕:'log',子任务:'subtask'};
   let target=(slots&&slots.target)||'task';
@@ -1432,7 +1432,50 @@ function agentRecord(slots){
   const items=(slots&&slots.items)||[];
   if(!items.length) return {created:[],errors:['没有可写入的条目']};
   const created=[], errors=[];
-  const MAIN_KEY={task:'任务名称',time:'事项',inbox:'内容',review:'日期',week:'周次'}[target]||'任务名称';
+  const tableCols = cols(target);
+  const tableColSet = new Set(tableCols.filter(x=>!META_COLS.has(x)));
+  const MAIN_KEY_BY_TABLE = {
+    task:'任务名称', time:'事项', inbox:'内容', review:'今日完成',
+    week:'本周目标', milestone:'阶段名称', log:'详情', subtask:'子项名称'
+  };
+  const NOTE_KEY_BY_TABLE = {
+    task:'备注', subtask:'备注', milestone:'目标说明', log:'详情'
+  };
+  const TEXT_SYNONYMS = new Set([
+    'title','name','task','content','text','summary','subject',
+    '任务','任务名称','事项','事项名','内容','标题','主题','摘要'
+  ]);
+  const DETAIL_SYNONYMS = new Set([
+    'desc','description','note','remarks','detail','details',
+    '备注','详情','说明','描述','补充','细节'
+  ]);
+  const MAIN_KEY = MAIN_KEY_BY_TABLE[target] || '任务名称';
+  const NOTE_KEY = NOTE_KEY_BY_TABLE[target] || '';
+  const DATE_KEY = tableColSet.has('日期') ? '日期' : (tableColSet.has('记录日期') ? '记录日期' : (tableColSet.has('计划日') ? '计划日' : ''));
+
+  const valToText = v => {
+    if (v === null || v === undefined) return '';
+    const uv = unwrapOneof(v);
+    if (uv === null || uv === undefined) return '';
+    if (typeof uv === 'object') {
+      if (Array.isArray(uv)) return uv.map(valToText).filter(Boolean).join('、');
+      return Object.entries(uv).map(([k, x]) => `${k}：${valToText(x)}`).filter(Boolean).join('；');
+    }
+    return String(uv).trim();
+  };
+  const appendLossless = (obj, col, extraParts) => {
+    if (!col || !tableColSet.has(col) || !extraParts.length) return;
+    let cur = String(obj[col] || '').trim();
+    const sep = (col === MAIN_KEY && col !== '备注' && col !== '详情') ? '｜' : '；';
+    extraParts.forEach(part => {
+      const p = String(part || '').trim();
+      if (!p) return;
+      if (cur && cur.includes(p)) return;
+      cur = cur ? (cur + sep + p) : p;
+    });
+    if (cur) obj[col] = cur;
+  };
+
   items.forEach((item,i)=>{
     // LLM 有时把 items 抽成字符串数组（如 ["产品周会","工单日清"]），
     // 这属于格式差异而非内容错误——按目标表主字段归一，不再整条拒掉。
@@ -1440,13 +1483,59 @@ function agentRecord(slots){
       item={[MAIN_KEY]:String(item)};
     }
     if(!item || typeof item!=='object'){ errors.push('第'+(i+1)+'条格式无法识别，未写入'); return; }
-    // 字段名别名照常映射（方便 Agent 用英文键），但不再按白名单过滤：
-    // 底层 addRecord 只会写入该表真实存在的列，不存在的列由数据库层天然忽略。
+
     const clean={};
+    const extraEntries=[];
     Object.entries(item).forEach(([k0,v])=>{
       if(v===null||v===undefined) return;
-      clean[FIELD_ALIAS[k0]||k0]=v;
+      const strVal = valToText(v);
+      if (strVal === '') return;
+      // 1) 原字段名本身就是目标表的真实列：直接保留
+      if (tableColSet.has(k0)) {
+        clean[k0] = v;
+        return;
+      }
+      // 2) date 键按目标表自动落到 日期 / 记录日期 / 计划日
+      if ((k0 === 'date' || k0 === '日期' || k0 === '记录日期' || k0 === '计划日') && DATE_KEY && clean[DATE_KEY] === undefined) {
+        clean[DATE_KEY] = v;
+        return;
+      }
+      // 3) 别名映射到目标表真实存在的列
+      const aliased = FIELD_ALIAS[k0];
+      if (aliased && tableColSet.has(aliased) && clean[aliased] === undefined) {
+        clean[aliased] = v;
+        return;
+      }
+      // 4) 通用标题/正文键（如 LLM 给 time 表写了 任务名称/title/内容）→ 落入目标表主字段
+      if (TEXT_SYNONYMS.has(k0) && tableColSet.has(MAIN_KEY)) {
+        if (clean[MAIN_KEY] === undefined || String(clean[MAIN_KEY]).trim() === '') {
+          clean[MAIN_KEY] = v;
+        } else {
+          extraEntries.push([k0, v]);
+        }
+        return;
+      }
+      // 5) 目标表不存在的额外字段：绝不静默丢弃，收集后无损归并
+      if (!META_COLS.has(k0)) {
+        extraEntries.push([k0, v]);
+      }
     });
+
+    if (extraEntries.length) {
+      const sinkCol = (NOTE_KEY && tableColSet.has(NOTE_KEY)) ? NOTE_KEY : (tableColSet.has(MAIN_KEY) ? MAIN_KEY : '');
+      const parts = extraEntries.map(([k, v]) => {
+        const txt = valToText(v);
+        if (!txt) return '';
+        return (DETAIL_SYNONYMS.has(k) || TEXT_SYNONYMS.has(k)) ? txt : `${k}：${txt}`;
+      }).filter(Boolean);
+      appendLossless(clean, sinkCol, parts);
+    }
+
+    // 单条写入时主字段意外为空，用原始用户消息兜底，绝不落空壳记录
+    if (items.length === 1 && tableColSet.has(MAIN_KEY) && (!clean[MAIN_KEY] || !String(clean[MAIN_KEY]).trim()) && rawMessage && String(rawMessage).trim()) {
+      clean[MAIN_KEY] = String(rawMessage).trim();
+    }
+
     // 时间/日期/枚举/时长统一归一（由 addRecord -> normalizeRecord 二次兜底）
     const relDate = v => {
       const s = String(v||'').trim();
@@ -1461,6 +1550,7 @@ function agentRecord(slots){
       return s;
     };
     if(clean['日期']) clean['日期']=relDate(clean['日期']);
+    if(clean['记录日期']) clean['记录日期']=relDate(clean['记录日期']);
     if(clean['计划日']) clean['计划日']=relDate(clean['计划日']);
     if(clean['到期日']) clean['到期日']=relDate(clean['到期日']);
     // 用户定：任务没给日期就放今天，确保能出现在日计划表里
@@ -1471,11 +1561,16 @@ function agentRecord(slots){
     if(target==='time' && !clean['日期']){
       clean['日期']=dateToday()+'T00:00:00Z';
     }
-    normalizeRecord(target, clean, cols(target), true, null);
+    if(target==='inbox' && tableColSet.has('记录日期') && !clean['记录日期']){
+      clean['记录日期']=dateToday()+'T00:00:00Z';
+    }
+    normalizeRecord(target, clean, tableCols, true, null);
 
     const r=addRecord(target, clean, 'agent');
-    created.push(Object.assign({table:target}, clean, {record_id:r.record_id}));
-    const d=JSON.stringify({user_message:'',parsed_slots:clean,created:[{table:target,record_id:r.record_id}],undone:0});
+    const savedRow=db.prepare(`SELECT * FROM ${q(target)} WHERE record_id=?`).get(r.record_id);
+    const savedBiz=savedRow ? allBizOf(savedRow, tableCols) : clean;
+    created.push(Object.assign({table:target}, savedBiz, {record_id:r.record_id}));
+    const d=JSON.stringify({user_message:String(rawMessage||''),parsed_slots:savedBiz,created:[{table:target,record_id:r.record_id}],undone:0});
     audit('agent','agent_record',target,r.record_id,d);
     const aid=db.prepare('SELECT last_insert_rowid() id').get().id;
     created[created.length-1]._audit_id=aid;
@@ -1573,12 +1668,34 @@ function getIntentSystem(){
   }catch(e){}
   return DEFAULT_INTENT;
 }
+// 按 context_max 动态控制历史上下文预算，预算内不截断用户的任何单条消息
+function historyCharBudget(){
+  return Math.max(12000, Math.min(aiContextMax(), 120000));
+}
+function formatHistoryLines(history, maxTurns){
+  const budget = historyCharBudget();
+  const perMsgMax = Math.max(8000, Math.floor(budget * 0.5));
+  const hist = (Array.isArray(history) ? history : []).slice(-(maxTurns || 20));
+  const lines = [];
+  let used = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const x = hist[i];
+    if (!x || !x.text) continue;
+    const role = x.role === 'me' ? '用户' : (x.role === 'ai' ? '助手' : null);
+    if (!role) continue;
+    const line = role + ': ' + String(x.text).slice(0, perMsgMax);
+    if (lines.length && used + line.length > budget) break;
+    lines.unshift(line);
+    used += line.length + 1;
+  }
+  return lines.join('\n');
+}
 // 自由兜底回复：让 Agent 自然接话，不再固定自我介绍
 async function freeReply(message, history){
   try{
     const cfg=getAIConfig();
     if(!cfg.base_url||!cfg.api_key) return null;
-    let ctx=(history||[]).slice(-10).map(x=>(x.role==='me'?'用户':'助手')+': '+String(x.text||'').slice(0,300)).join('\n');
+    let ctx=formatHistoryLines(history, 12);
     const sys=getPrompts().system||'你是潮汐助理，用户的时间与精力管家。';
     const r=await fetch(cfg.base_url.replace(/\/+$/,'')+'/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+cfg.api_key},
@@ -1596,13 +1713,10 @@ async function freeReply(message, history){
 async function classifyIntent(message, history){
   const cfg=getAIConfig();
   if(!cfg.base_url||!cfg.api_key) return classifyByKeyword(message);
-  // 上下文预算：历史 + 当前问题，超 context_max 时保留最近轮
-  let hist=(history||[]).slice(-20);
-  let ctx=hist.map(x=>(x.role==='me'?'用户':'助手')+': '+String(x.text||'').slice(0,500)).join('\n');
-  const ctxMax=cfg.context_max;
-  if(ctx.length>ctxMax) ctx=ctx.slice(-ctxMax);
+  // 上下文预算：按 context_max 保留近期完整轮次，不对单条消息做 500 字截断
+  const ctx = formatHistoryLines(history, 20);
   const messages=[
-    {role:'system',content:getIntentSystem()+'\n\n'+nowContext()+'\n\n【承接上文】若当前输入是「需要/好/是/对/可以/来一个」这类简短确认或指代，结合近期对话判断它延续的是哪一轮意图，按那个意图处理，不要当成独立的新请求或闲聊。'},
+    {role:'system',content:getIntentSystem()+'\n\n'+nowContext()+'\n\n【承接上文】若当前输入是「需要/好/是/对/可以/来一个」这类简短确认或指代，结合近期对话判断它延续的是哪一轮意图，按那个意图处理，不要当成独立的新请求或闲聊。\n\n【原文保真】抽取 record 的 items 时，必须完整保留用户原话的所有关键信息、细节、并列项与限定条件，禁止擅自缩写、省略或改写。'},
     {role:'user',content:(ctx?('近期对话：\n'+ctx+'\n\n'):'')+'当前输入：'+message}
   ];
   try{
@@ -1683,14 +1797,23 @@ function buildAgentSystem(intent, slots){
   return parts.join('\n\n---\n\n');
 }
 // 让 LLM 按技能模板重述确定性数据；失败返回 null 由调用方兜底
-// 对话历史 → OpenAI 多轮 messages（前端 role: me/ai → user/assistant）
+// 对话历史 → OpenAI 多轮 messages（按 context_max 预算保留完整轮次，不截断正常消息）
 function historyToMessages(history, limit){
-  const out=[];
-  (Array.isArray(history)?history:[]).slice(-(limit||12)).forEach(x=>{
-    if(!x||!x.text) return;
+  const budget = historyCharBudget();
+  const perMsgMax = Math.max(8000, Math.floor(budget * 0.5));
+  const hist = (Array.isArray(history)?history:[]).slice(-(limit||12));
+  const out = [];
+  let used = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const x = hist[i];
+    if(!x||!x.text) continue;
     const role=(x.role==='me')?'user':(x.role==='ai')?'assistant':null;
-    if(role) out.push({role,content:String(x.text).slice(0,2000)});
-  });
+    if(!role) continue;
+    const content = String(x.text).slice(0, perMsgMax);
+    if (out.length && used + content.length > budget) break;
+    out.unshift({role, content});
+    used += content.length;
+  }
   return out;
 }
 async function renderWithSkill(intent, slots, facts, fallback, history){
@@ -1721,8 +1844,8 @@ async function extractSlotsFromContext(message, history, prevSlots){
     if(!cfg.base_url||!cfg.api_key) return null;
     const sys='你是数据抽取器。结合对话历史，判断用户这句（可能是「需要/好/是」这类确认）真正要记什么内容。'
       +'只输出严格 JSON：{"target":"task|time|inbox","items":[{"中文字段名":"值"}]}。'
-      +'task用任务名称/计划日/到期日/优先级，time用事项/日期/开始时间/结束时间/时长，inbox用内容/类型。'
-      +'若用户是在确认上一轮助手提到的事项，就记那件事的完整内容，不是「需要」二字。';
+      +'task用任务名称/计划日/到期日/优先级/备注，time用事项/日期/开始时间/结束时间/时长，inbox用内容/类型。'
+      +'必须完整保留用户原话的所有细节与并列项，禁止缩写或省略；若用户是在确认上一轮助手提到的事项，就记那件事的完整内容，不是「需要」二字。';
     const msgs=[{role:'system',content:sys+'\n\n'+nowContext()}]
       .concat(historyToMessages(history))
       .concat([{role:'user',content:'当前用户这句：'+message}]);
@@ -2530,13 +2653,13 @@ async function processAgentChat(b, message){
       if(extracted && Array.isArray(extracted.items) && extracted.items.length){
         intent.slots=extracted;
       } else {
-        const raw=message.replace(/^(记一下|记录一下|加个任务|今天的计划是|今日计划|今天计划|我的思考|我的想法|思考|想法)\s*[：:]?/,'').trim();
+        const raw=message.replace(/^(记一下|记录一下|加个任务|今天的计划是|今日计划|今天计划|我的思考|我的想法|思考|想法)\s*[：:]?/,'').trim() || message;
         const tg=(intent.slots&&intent.slots.target)||inferTarget(raw);
         const item=tg==='inbox'?{'内容':raw}:tg==='time'?{'事项':raw}:{'任务名称':raw};
         intent.slots=Object.assign({},intent.slots||{},{target:tg,items:[item]});
       }
     }
-    const r=agentRecord(intent.slots);
+    const r=agentRecord(intent.slots, message);
     data.created=r.created;
     audit_ids=r.created.map(x=>x._audit_id).filter(Boolean);
     data.recent=r.created.map(x=>({record_id:x.record_id,table:x.table||intent.slots.target,

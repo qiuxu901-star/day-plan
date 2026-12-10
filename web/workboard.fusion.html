@@ -707,14 +707,8 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     border:1px solid var(--line);border-bottom-left-radius:5px}
   .agent-bubble .undo{margin-left:10px;padding:3px 9px;border:1px solid var(--terra);
     border-radius:6px;background:transparent;color:var(--terra);font-size:12px;cursor:pointer}
-  .user-struct-card{display:flex;flex-direction:column;gap:6px}
-  .user-struct-card .usc-title{font-weight:600}
-  .user-struct-card .usc-fields{display:flex;flex-wrap:wrap;gap:5px}
-  .user-struct-card .usc-field{font-size:11px;padding:2px 8px;border-radius:10px;
-    background:var(--card);border:1px solid var(--sage);color:var(--ink);font-weight:400}
-  .user-struct-card .usc-field b{color:var(--terra);font-weight:700}
-  .user-struct-card .usc-raw{font-size:11px;color:var(--muted);opacity:.75;
-    border-top:1px dashed var(--sage);padding-top:4px;margin-top:2px;white-space:pre-wrap}
+  .user-struct-card{display:block;white-space:pre-wrap;word-break:break-word}
+  .user-struct-card.user-msg-raw{font-weight:400;line-height:1.7}
   .agent-top3{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
   .agent-top3 span{padding:5px 10px;border-radius:8px;background:var(--terra-soft);
     color:var(--terra);font-size:12px}
@@ -3852,53 +3846,10 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if (typeof reloadAndRefresh === 'function') return reloadAndRefresh();
     if (typeof refreshAll === 'function') refreshAll();
   }
-  // 把用户口述解析成结构化卡片（仅展示用，不写库；写库仍由后端 Agent 负责）
-  function parseUserInputCard(text){
-    var raw=String(text||'').trim();
-    var out={title:'',fields:[]};
-    // 严格校验时钟范围（避免把年份 2026 当成时间）
-    var clk='(?:(?:[01]\\d|2[0-3])[0-5]\\d|(?:[01]?\\d|2[0-3])[:：][0-5]\\d|(?:上午|下午|晚上|中午|早上)\\s*\\d{1,2}点(?:半)?)';
-    var segRe=new RegExp('(?:^|[^\\d])('+clk+')\\s*[-—~至到]\\s*('+clk+')(?=[^\\d]|$)');
-    var seg=raw.match(segRe);
-    if(seg){
-      out.fields.push(['时间',seg[1]+'–'+seg[2]]);
-      out.title=raw.replace(seg[0],' ').trim();
-    }
-    // 单个时间点（不把年份/编号误判为时间）
-    if(!seg){
-      var singleClkRe=/(?:^|[^\d])((?:[01]\d|2[0-3])[0-5]\d|(?:[01]?\d|2[0-3])[:：][0-5]\d)(?=[^\d年]|$)/;
-      var clock=raw.match(singleClkRe);
-      if(clock){ out.fields.push(['时间',clock[1]]); }
-    }
-    // 优先级（显示 P0/P1/P2）
-    var pri=raw.match(/P\s*([012])\s*级?/i);
-    if(pri) out.fields.push(['优先级','P'+pri[1]]);
-    // 日期
-    var dt=raw.match(/(\d{1,2}月\d{1,2}[日号]?|\d{4}-\d{1,2}-\d{1,2}|今天|明天|后天|下?周[一二三四五六日])/);
-    if(dt) out.fields.push(['日期',dt[1]]);
-    // 关键词→类型
-    var hasValidClock = !!(seg || /(?:^|[^\d])(?:(?:[01]\d|2[0-3])[0-5]\d|(?:[01]?\d|2[0-3])[:：][0-5]\d)(?=[^\d年]|$)/.test(raw));
-    if(/计划|要|安排|准备|待办/.test(raw)) out.fields.push(['去向','任务表']);
-    else if(/思考|想法|观点|疑问|为什么|是不是/.test(raw)) out.fields.push(['去向','收集箱']);
-    else if(/做完|完成了|刚才|已|做了/.test(raw) || hasValidClock) out.fields.push(['去向','时间记录']);
-    // 标题兜底：去掉前缀
-    if(!out.title){
-      out.title=raw.replace(/^(记一下|记录一下|加个任务|今天的计划是|今日计划|今天计划|我的思考|我的想法|思考|想法)\s*[：:]?/,'').trim();
-    }
-    // 标题太长截断展示
-    if(out.title.length>60) out.title=out.title.slice(0,58)+'…';
-    return out;
-  }
+  // 用户输入原样无损展示：不截断、不删除前缀、不硬编码猜测标签转化
   function renderUserCard(text){
-    var c=parseUserInputCard(text);
-    var h='<div class="user-struct-card"><div class="usc-title">'+escHtml(c.title||text)+'</div>';
-    if(c.fields.length){
-      h+='<div class="usc-fields">';
-      c.fields.forEach(function(f){ h+='<span class="usc-field"><b>'+escHtml(f[0])+'</b> '+escHtml(f[1])+'</span>'; });
-      h+='</div>';
-    }
-    h+='<div class="usc-raw">'+escHtml(text)+'</div></div>';
-    return h;
+    var raw=String(text==null?'':text);
+    return '<div class="user-struct-card user-msg-raw">'+escHtml(raw)+'</div>';
   }
   function renderToolConfirmCard(r){
     var box=$('agentThread'); if(!box) return;
@@ -4009,7 +3960,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
         }
         if(r.need_confirm && r.intent==='tool' && r.data && r.data.confirm_call){
           renderToolConfirmCard(r);
-          agentState.history.push({role:'ai',text:(r.reply||'（等待确认高危操作）').slice(0,4000),ts:Date.now()}); saveAgentHistory();
+          agentState.history.push({role:'ai',text:(r.reply||'（等待确认高危操作）').slice(0,20000),ts:Date.now()}); saveAgentHistory();
           return;
         }
         var html=mdToHtml(r.reply||'');
@@ -4019,7 +3970,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
           }).join('')+'</div>';
         }
         agentBubble('ai',html,r);
-        var hEntry={role:'ai',text:(r.reply||'').slice(0,4000),ts:Date.now()};
+        var hEntry={role:'ai',text:(r.reply||'').slice(0,20000),ts:Date.now()};
         if(r.data && r.data.recent && r.data.recent.length) hEntry.recent=r.data.recent;
         if(r.data && r.data.pending_action) hEntry.pending_action=r.data.pending_action;
         agentState.history.push(hEntry); saveAgentHistory();
