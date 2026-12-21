@@ -2906,15 +2906,31 @@ async function handle(req,res){
       .run(nextAttempts, errMsg, nextStatus, id);
     return json(res,200,{ok:true,id,attempts:nextAttempts,status:nextStatus});
   }
+  if (p==='/api/sync/retry-failed' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const b=await readBody(req);
+    const ids=Array.isArray(b.ids) ? b.ids.map(x=>parseInt(x,10)).filter(x=>Number.isFinite(x)) : [];
+    let r;
+    if(ids.length){
+      const ph=ids.map(()=>'?').join(',');
+      r=db.prepare(`UPDATE sync_queue SET status='pending', attempts=0, last_error=NULL WHERE status='failed' AND id IN (${ph})`).run(...ids);
+    } else {
+      r=db.prepare(`UPDATE sync_queue SET status='pending', attempts=0, last_error=NULL WHERE status='failed'`).run();
+    }
+    audit('sync','retry_failed','sync_queue','',JSON.stringify({requeued:r.changes,ids}));
+    return json(res,200,{ok:true,requeued:r.changes});
+  }
   if (p==='/api/sync/push' && method==='POST'){
     if(!auth(req)) return json(res,401,{detail:'未登录'});
     const b=await readBody(req), t=b.table, recs=b.records||[];
     if(!TABLES.includes(t)||!Array.isArray(recs)) return json(res,400,{detail:'参数非法'});
-    let pushed=0, skipped=0;
+    let pushed=0, skipped=0, pruned=0, pruneSkippedReason='';
     const c=cols(t);
+    const platformIds=new Set();
     recs.forEach(r=>{
-      const rid=r.record_id; if(!rid) return;
-      const pending=db.prepare(`SELECT count(*) n FROM sync_queue WHERE table_name=? AND record_id=? AND status='pending'`).get(t,rid).n;
+      const rid=r && r.record_id; if(!rid) return;
+      platformIds.add(String(rid));
+      const pending=db.prepare(`SELECT count(*) n FROM sync_queue WHERE table_name=? AND record_id=? AND status IN ('pending','failed')`).get(t,rid).n;
       if(pending){ skipped++; return; }
       const existing=db.prepare(`SELECT _created_at FROM ${q(t)} WHERE record_id=?`).get(rid);
       const createdAt=(existing && existing._created_at) ? existing._created_at : now();
@@ -2925,7 +2941,29 @@ async function handle(req,res){
       db.prepare(`INSERT OR REPLACE INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map(()=>'?').join(',')})`).run(...vals);
       pushed++;
     });
-    return json(res,200,{pushed,skipped_pending:skipped});
+    // 下行删除对账：仅在明确传入 full_snapshot=true 时启用，并受四重安全护栏保护
+    if (b.full_snapshot === true) {
+      const syncedRows=db.prepare(`SELECT * FROM ${q(t)} WHERE _sync_status='synced'`).all();
+      // 护栏 1：防平台接口异常返回空数组误清空整张表
+      if (platformIds.size === 0 && syncedRows.length > 0) {
+        pruneSkippedReason = 'empty_snapshot_guard';
+      } else {
+        // 护栏 2：保护本地所有 pending / failed 队列关联记录
+        const protectedRows=db.prepare(`SELECT DISTINCT record_id FROM sync_queue WHERE table_name=? AND status IN ('pending','failed')`).all(t);
+        const protectedIds=new Set(protectedRows.map(x=>String(x.record_id)));
+        syncedRows.forEach(row=>{
+          const rid=String(row.record_id||'');
+          if(!rid || platformIds.has(rid) || protectedIds.has(rid)) return;
+          // 护栏 3 & 4：仅删 _sync_status='synced' 记录，留存完整 before 快照审计，不入 sync_queue 防循环
+          audit('sync','sync_prune',t,rid,JSON.stringify({before:row,reason:'deleted_on_platform',restorable:true}));
+          db.prepare(`DELETE FROM ${q(t)} WHERE record_id=?`).run(rid);
+          pruned++;
+        });
+      }
+    }
+    const resp={pushed,skipped_pending:skipped,pruned};
+    if(pruneSkippedReason) resp.prune_skipped_reason=pruneSkippedReason;
+    return json(res,200,resp);
   }
 
   // 开放 API（X-API-Key）

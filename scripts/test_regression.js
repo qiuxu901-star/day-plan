@@ -1190,6 +1190,73 @@ async function main() {
       await reqJson(apiBase, '/api/skills/' + skRes.json.id, { method: 'DELETE', headers: authHdr });
     });
 
+    await test('下行删除对账 & retry-failed: 平台删记录自动清理并留审计 + pending/failed/空快照受保护', async () => {
+      // 1) 在 inbox 推 2 条已同步记录（ib_keep, ib_del_on_plat），再建 1 条本地未同步 pending 记录（ib_local_pend）
+      const p1 = await reqJson(apiBase, '/api/sync/push', {
+        method: 'POST', headers: authHdr,
+        body: {
+          table: 'inbox',
+          records: [
+            { record_id: 'ib_keep', '内容': '保留记录', '类型': '思考' },
+            { record_id: 'ib_del_on_plat', '内容': '平台即将删除的记录', '类型': '收集' }
+          ]
+        }
+      });
+      assert.strictEqual(p1.status, 200);
+      assert.strictEqual(p1.json.pushed, 2);
+      const localAdd = await reqJson(apiBase, '/api/v1/inbox', {
+        method: 'POST', headers: authHdr, body: { '内容': '本地新建待同步', '类型': '思考' }
+      });
+      const localPendId = localAdd.json.record_id;
+
+      // 2) full_snapshot=true 时仅含 ib_keep -> 应删除 ib_del_on_plat，保留 ib_keep 与 localPendId
+      const p2 = await reqJson(apiBase, '/api/sync/push', {
+        method: 'POST', headers: authHdr,
+        body: {
+          table: 'inbox',
+          full_snapshot: true,
+          records: [{ record_id: 'ib_keep', '内容': '保留记录', '类型': '思考' }]
+        }
+      });
+      assert.strictEqual(p2.status, 200);
+      assert.strictEqual(p2.json.pruned, 1, '未删除平台已删的 synced 记录');
+      assert.strictEqual((await reqJson(apiBase, '/api/v1/inbox/ib_del_on_plat', { headers: authHdr })).status, 404);
+      assert.strictEqual((await reqJson(apiBase, '/api/v1/inbox/ib_keep', { headers: authHdr })).status, 200);
+      assert.strictEqual((await reqJson(apiBase, '/api/v1/inbox/' + localPendId, { headers: authHdr })).status, 200, '误删了本地 pending 记录');
+
+      // 校验 audit_log 留存了 sync_prune 完整 before 快照，且不入 sync_queue 防循环
+      const adb = new DatabaseSync(dbPath, { readOnly: true });
+      const prAud = adb.prepare("SELECT detail FROM audit_log WHERE action='sync_prune' AND record_id='ib_del_on_plat'").get();
+      const prQ = adb.prepare("SELECT count(*) n FROM sync_queue WHERE record_id='ib_del_on_plat'").get().n;
+      adb.close();
+      assert(prAud && JSON.parse(prAud.detail).before['内容'] === '平台即将删除的记录', 'sync_prune 未保留 before 快照');
+      assert.strictEqual(prQ, 0, 'sync_prune 不应再入 sync_queue');
+
+      // 3) 空快照护栏：task 表已有 >5 条已同步记录，传入 full_snapshot=true + records=[] 必须拒绝清空
+      const emptyPush = await reqJson(apiBase, '/api/sync/push', {
+        method: 'POST', headers: authHdr,
+        body: { table: 'task', full_snapshot: true, records: [] }
+      });
+      assert.strictEqual(emptyPush.status, 200);
+      assert.strictEqual(emptyPush.json.pruned, 0);
+      assert.strictEqual(emptyPush.json.prune_skipped_reason, 'empty_snapshot_guard');
+
+      // 4) /api/sync/retry-failed 将 failed 队列项重置回 pending
+      const pendList = (await reqJson(apiBase, '/api/sync/pending', { headers: authHdr })).json;
+      const targetQ = pendList.find(x => x.record_id === localPendId);
+      assert(targetQ, '找不到 localPendId 队列项');
+      await reqJson(apiBase, '/api/sync/fail', {
+        method: 'POST', headers: authHdr, body: { id: targetQ.id, error: 'sim path err', max_attempts: 1 }
+      });
+      const retryRes = await reqJson(apiBase, '/api/sync/retry-failed', {
+        method: 'POST', headers: authHdr, body: { ids: [targetQ.id] }
+      });
+      assert.strictEqual(retryRes.status, 200);
+      assert.strictEqual(retryRes.json.requeued, 1);
+      const pendAfterRetry = (await reqJson(apiBase, '/api/sync/pending', { headers: authHdr })).json;
+      assert(pendAfterRetry.some(x => x.id === targetQ.id), 'retry-failed 后队列项未回到 pending');
+    });
+
     // ==================== 前端 JSDOM 交互回归测试 ====================
 
     await test('前端 JSDOM: P0-02(subtask路由+父ID) / P0-06(不双发+client_msg_id) / P1-06(单撤销按钮全撤) / P2-01..05', async () => {

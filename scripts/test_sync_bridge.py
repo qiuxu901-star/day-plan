@@ -144,6 +144,32 @@ class TestSyncBridge(unittest.TestCase):
         self.assertEqual(res["skipped"], [5])
         self.assertEqual(res["acked"], [1, 2, 3])
 
+    def test_resolve_skill_dir_fallback_and_down_sync_full_snapshot(self):
+        """动态探测 WorkBuddy 升级后的脚本目录 + down_sync 传 full_snapshot=True。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            new_db_dir = root / "workbuddy-html" / "scripts" / "database"
+            new_db_dir.mkdir(parents=True)
+            (new_db_dir / "query_database_record.py").write_text("# ok", encoding="utf-8")
+            (new_db_dir / "batch_add_database_records.py").write_text("# ok", encoding="utf-8")
+            missing = root / "library" / "database"
+            resolved = sb.resolve_skill_dir(env_dir="", candidates=[missing], search_roots=[root])
+            self.assertEqual(resolved, new_db_dir)
+
+        push_bodies = []
+
+        def fake_api(cfg, path, method="GET", body=None):
+            if path == "/api/sync/push":
+                push_bodies.append(body)
+            return {"pushed": 1, "skipped_pending": 0, "pruned": 0}
+
+        with mock.patch.object(sb, "platform_query", return_value=[{"record_id": "p1"}]), \
+             mock.patch.object(sb, "api", side_effect=fake_api):
+            sb.down_sync({"base_url": "http://mock"})
+
+        self.assertEqual(len(push_bodies), 7)  # 8 表跳过 subtask
+        self.assertTrue(all(b.get("full_snapshot") is True for b in push_bodies))
+
 
 class TestBuildDbSubtask(unittest.TestCase):
     def test_build_db_creates_full_subtask_schema_when_platform_failed(self):

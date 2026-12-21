@@ -27,10 +27,68 @@ import urllib.error
 ROOT = pathlib.Path(__file__).resolve().parent
 EXPORT = ROOT / "export"
 CONFIG = pathlib.Path.home() / ".workbuddy" / "workboard" / "config.json"
-SKILL_DIR = pathlib.Path(
-    "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
-    "resources/plugins/workbuddy-builtin/skills/library/database"
+
+_REQUIRED_SKILL_SCRIPTS = ("query_database_record.py", "batch_add_database_records.py")
+_DEFAULT_SKILL_CANDIDATES = (
+    pathlib.Path(
+        "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
+        "resources/plugins/workbuddy-builtin/skills/workbuddy-html/scripts/database"
+    ),
+    pathlib.Path(
+        "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
+        "resources/plugins/workbuddy-builtin/skills/library/database"
+    ),
 )
+
+
+def _is_valid_skill_dir(d):
+    p = pathlib.Path(d)
+    return p.is_dir() and all((p / name).is_file() for name in _REQUIRED_SKILL_SCRIPTS)
+
+
+def resolve_skill_dir(env_dir=None, candidates=None, search_roots=None):
+    """自动探测 WorkBuddy 内置 database 脚本目录，避免客户端升级改目录名后同步静默断连。"""
+    override = env_dir if env_dir is not None else os.environ.get("WB_SKILL_DIR", "").strip()
+    if override and _is_valid_skill_dir(override):
+        return pathlib.Path(override)
+
+    cand_list = candidates if candidates is not None else _DEFAULT_SKILL_CANDIDATES
+    for c in cand_list:
+        if _is_valid_skill_dir(c):
+            return pathlib.Path(c)
+
+    roots = search_roots if search_roots is not None else (
+        pathlib.Path("/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/plugins"),
+        pathlib.Path.home() / ".workbuddy" / "plugins" / "cache" / "workbuddy-builtin",
+    )
+    found = []
+    for root in roots:
+        root_p = pathlib.Path(root)
+        if not root_p.is_dir():
+            continue
+        try:
+            for hit in root_p.rglob("query_database_record.py"):
+                parent = hit.parent
+                if _is_valid_skill_dir(parent):
+                    found.append((hit.stat().st_mtime, parent))
+        except OSError:
+            continue
+    if found:
+        found.sort(key=lambda x: x[0], reverse=True)
+        return found[0][1]
+
+    return _DEFAULT_SKILL_CANDIDATES[0]
+
+
+SKILL_DIR = resolve_skill_dir()
+
+
+def get_skill_dir():
+    """返回当前可用的脚本目录；若缓存目录已失效（如刚升级）则重新探测。"""
+    global SKILL_DIR
+    if not _is_valid_skill_dir(SKILL_DIR):
+        SKILL_DIR = resolve_skill_dir()
+    return SKILL_DIR
 
 TABLES = {
     "task": "bxluDICB3pU5oFPbnX4IAl",
@@ -241,8 +299,9 @@ def api(cfg, path, method="GET", body=None):
 def platform_query(dbid, page_size=200):
     """调平台脚本拉全量（宿主 IPC 认证）。"""
     rows, cursor = [], ""
+    sdir = get_skill_dir()
     while True:
-        args = ["python3", str(SKILL_DIR / "query_database_record.py"),
+        args = ["python3", str(sdir / "query_database_record.py"),
                 "--database-id", dbid, "--page-size", str(page_size)]
         if cursor:
             args += ["--start-cursor", cursor]
@@ -269,8 +328,9 @@ def field_types(dbid):
     """拉取字段类型映射：select/date 必须用对应 oneof，否则平台静默存空。"""
     if dbid in _SCHEMA_CACHE:
         return _SCHEMA_CACHE[dbid]
+    sdir = get_skill_dir()
     p = subprocess.run(
-        ["python3", str(SKILL_DIR / "get_database_schema.py"),
+        ["python3", str(sdir / "get_database_schema.py"),
          "--database-id", dbid], capture_output=True, text=True, timeout=120)
     raw = p.stdout.strip()
     i = raw.find("{")
@@ -315,21 +375,22 @@ def wrap_oneof(payload, types):
 
 def platform_write(dbid, op, rid, payload):
     """回写平台：add / update / delete。字段值按类型做 oneof 包装；add 返回平台真实 record_id。"""
+    sdir = get_skill_dir()
     script = {"add": "batch_add_database_records.py",
               "update": "batch_update_database_records.py",
               "delete": "batch_delete_database_records.py"}[op]
     if op == "add":
         recs = [wrap_oneof(payload, field_types(dbid))]
-        args = ["python3", str(SKILL_DIR / script),
+        args = ["python3", str(sdir / script),
                 "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     elif op == "update":
         recs = [{"record_id": rid,
                  "properties": wrap_oneof(payload, field_types(dbid))}]
-        args = ["python3", str(SKILL_DIR / script),
+        args = ["python3", str(sdir / script),
                 "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     else:
         # 删除脚本要的是 --record-ids（ID 列表），不是 --records 对象数组
-        args = ["python3", str(SKILL_DIR / script),
+        args = ["python3", str(sdir / script),
                 "--database-id", dbid, "--record-ids", json.dumps([rid], ensure_ascii=False)]
     p = subprocess.run(args, capture_output=True, text=True, timeout=180)
     try:
@@ -362,7 +423,7 @@ def fetch_all_live(cfg, table):
 
 
 def down_sync(cfg, dry=False):
-    """平台 -> 新库。拉平台快照推送；pending 记录由服务端跳过。"""
+    """平台 -> 新库。拉平台全量快照推送（含下行删除对账；pending/failed 记录由服务端保护跳过）。"""
     result = {"pushed": {}, "errors": []}
     for table, dbid in TABLES.items():
         if table == "subtask":
@@ -373,7 +434,7 @@ def down_sync(cfg, dry=False):
                 result["pushed"][table] = len(rows)
                 continue
             resp = api(cfg, "/api/sync/push", "POST",
-                       {"table": table, "records": rows})
+                       {"table": table, "records": rows, "full_snapshot": True})
             result["pushed"][table] = resp
         except Exception as e:
             result["errors"].append(f"{table}: {e}")
@@ -474,6 +535,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["full", "down", "up"], default="full")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="上行同步前先把 status=failed 的队列项重置为 pending 以便重试")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -482,7 +545,9 @@ def main():
     except Exception as e:
         raise SystemExit(f"登录自托管 API 失败（检查 config.json 的 password）: {e}")
     out = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
-           "mode": args.mode, "dry": args.dry_run}
+           "mode": args.mode, "dry": args.dry_run, "skill_dir": str(get_skill_dir())}
+    if args.retry_failed and not args.dry_run:
+        out["retry_failed"] = api(cfg, "/api/sync/retry-failed", "POST", {})
     if args.mode in ("full", "down"):
         out["down"] = down_sync(cfg, args.dry_run)
     if args.mode in ("full", "up"):
