@@ -50,7 +50,10 @@ if grep -q '^WB_JWT_SECRET=CHANGE_ME' "$APP_DIR/config/workboard.env"; then
 fi
 if [ -n "$NODE_BIN" ]; then
   "$NODE_BIN" -c "$REPO/server.js"
-  echo "    server.js 语法预检通过 ($("$NODE_BIN" -v))"
+  for f in "$REPO"/lib/*.js; do
+    [ -f "$f" ] && "$NODE_BIN" -c "$f"
+  done
+  echo "    server.js 及 lib/*.js 语法预检通过 ($("$NODE_BIN" -v))"
 else
   echo "    ⚠️  未找到 node 可执行文件，无法执行语法预检"
   exit 1

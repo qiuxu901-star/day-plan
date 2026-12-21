@@ -1336,6 +1336,65 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 
   <!-- ===== Agent 管理（独立页） ===== -->
   <section class="view" id="view-agentadmin" style="padding:24px;max-width:1100px">
+    <div class="panel" style="padding:20px;margin-bottom:18px">
+      <div class="panel-head"><h2 style="margin:0 0 6px">个人微信大管家（24×7 云端在线）</h2><span class="hint" style="color:var(--muted);font-size:13px">腾讯官方 iLink 协议 · 电脑关机照常收发消息与定时主动推送</span></div>
+      <div id="wxStatusBar" style="margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);font-size:13px;line-height:1.7">正在读取状态…</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+        <button id="wxQrBtn" style="padding:8px 16px;border:0;border-radius:10px;background:var(--sage);color:#fff;cursor:pointer;font-size:13px">扫码绑定个人微信</button>
+        <button id="wxTestBtn" style="padding:8px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer;font-size:13px">发送测试推送</button>
+        <button id="wxToggleBtn" style="padding:8px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer;font-size:13px">暂停/启用</button>
+        <button id="wxLogoutBtn" style="padding:8px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--terra);cursor:pointer;font-size:13px">解绑微信</button>
+        <span id="wxMsg" style="font-size:12px;align-self:center;color:var(--muted)"></span>
+      </div>
+      <div id="wxQrBox" style="display:none;margin-top:14px;padding:16px;border:1px dashed var(--sage);border-radius:12px;background:#fff;text-align:center">
+        <div id="wxQrSvg" style="display:inline-block"></div>
+        <div id="wxQrHint" style="font-size:13px;color:var(--ink);margin-top:8px">请用个人微信扫一扫上方二维码并在手机上确认登录</div>
+      </div>
+    </div>
+
+    <div class="panel" style="padding:20px;margin-bottom:18px">
+      <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div><h2 style="margin:0 0 6px">主动推送与计划追踪规则</h2><span class="hint" style="color:var(--muted);font-size:13px">云端 24×7 定时触发 · 全部时间与提示词可编辑，不写死代码</span></div>
+        <button id="jobAddBtn" style="padding:7px 14px;border:0;border-radius:10px;background:var(--sage);color:#fff;cursor:pointer;font-size:12px">+ 新建推送规则</button>
+      </div>
+      <div id="proactiveJobList" style="display:flex;flex-direction:column;gap:10px;margin-top:14px"></div>
+      <div id="proactiveJobEditor" style="display:none;margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:11px;background:var(--paper)">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:10px">
+          <input id="pjName" placeholder="规则名称（如 每日开工提醒）" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)">
+          <select id="pjType" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)">
+            <option value="kickoff">开工重点推送（TOP3+逾期）</option>
+            <option value="plan_tracking">计划完成情况追踪</option>
+            <option value="wrap">收工复盘对账</option>
+            <option value="custom_prompt">自定义 Agent 提示词任务</option>
+          </select>
+          <select id="pjSched" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)">
+            <option value="daily">每天</option>
+            <option value="workdays">仅工作日（周一至周五）</option>
+            <option value="weekly">每周指定星期</option>
+            <option value="interval">固定间隔（分钟）</option>
+          </select>
+          <input id="pjTime" placeholder="时间 HH:MM（如 10:00）" value="10:00" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)">
+        </div>
+        <textarea id="pjPrompt" rows="4" placeholder="推送内容与风格提示词（可直接修改，保存即生效）" style="width:100%;box-sizing:border-box;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:12px;line-height:1.6"></textarea>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button id="pjSave" style="padding:7px 16px;border:0;border-radius:8px;background:var(--sage);color:#fff;cursor:pointer;font-size:13px">保存规则</button>
+          <button id="pjCancel" style="padding:7px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--muted);cursor:pointer;font-size:13px">取消</button>
+        </div>
+      </div>
+      <div style="margin-top:14px">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">最近推送记录</div>
+        <div id="proactiveLogList" style="font-size:12px;color:var(--muted);line-height:1.7;max-height:180px;overflow:auto"></div>
+      </div>
+    </div>
+
+    <div class="panel" style="padding:20px;margin-bottom:18px">
+      <div class="panel-head"><h2 style="margin:0 0 6px">云端 Remote MCP 对接</h2><span class="hint" style="color:var(--muted);font-size:13px">标准 MCP Streamable HTTP（2025-03-26）· 供 Arthur 大管家或任意 Bot 读写潮汐</span></div>
+      <div style="margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--paper);font-family:ui-monospace,monospace;font-size:12px;word-break:break-all">
+        端点：https://2566.online/workboard/api/mcp<br>
+        鉴权：Header <code>X-API-Key: &lt;APP Key&gt;</code> 或 URL 参数 <code>?key=&lt;APP Key&gt;</code>（可在「APP Key」页生成 write 权限 Key）
+      </div>
+    </div>
+
     <div class="panel" style="padding:20px">
       <div class="panel-head"><h2 style="margin:0 0 6px">Agent 提示词</h2><span class="hint" style="color:var(--muted);font-size:13px">唯一系统提示词 · 能力规则请到下方技能库修改对应 Skill</span></div>
 
@@ -3749,6 +3808,135 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     wbApi('/prompts',{method:'GET'}).then(function(p){
       var t=p.__tests; if(t&&t.content) $('kitTests').textContent=t.content.slice(0,4000);
     }).catch(function(){});
+    initWechatProactiveUI();
+  }
+  var wxQrTimer=null, editingJobId=null;
+  function loadWechatStatus(){
+    var bar=$('wxStatusBar'); if(!bar) return;
+    wbApi('/wechat/status').then(function(s){
+      var stText = !s.bound ? '未绑定（点击下方按钮扫码绑定个人微信）'
+        : (s.enabled ? (s.polling ? '🟢 在线监听中（24×7 云端常驻）' : '🟡 已绑定（等待连接）') : '⏸ 已暂停');
+      var lines = ['状态：<b>'+escHtml(stText)+'</b>'];
+      if(s.ilink_bot_id) lines.push('Bot ID：'+escHtml(s.ilink_bot_id)+(s.ilink_user_id_masked?(' · 已绑定用户 '+escHtml(s.ilink_user_id_masked)):''));
+      lines.push('主动推送会话令牌：'+(s.has_context_token?'✅ 已就绪（可直接主动推送）':'⚠️ 尚未收到首条微信消息（绑定后请先在微信给大管家发任意一句话激活推送令牌）'));
+      if(s.last_inbound_at || s.last_outbound_at) lines.push('最近入站：'+(s.last_inbound_at||'—')+' ｜ 最近推送：'+(s.last_outbound_at||'—'));
+      if(s.last_error) lines.push('<span style="color:var(--terra)">最近异常：'+escHtml(s.last_error)+'</span>');
+      bar.innerHTML = lines.join('<br>');
+      var tg=$('wxToggleBtn'); if(tg) tg.setAttribute('data-en', s.enabled?'1':'0');
+    }).catch(function(e){ bar.textContent='读取微信状态失败：'+e.message; });
+  }
+  function loadProactiveJobs(){
+    var box=$('proactiveJobList'), logBox=$('proactiveLogList');
+    if(!box) return;
+    wbApi('/proactive/jobs').then(function(list){
+      if(!Array.isArray(list) || !list.length){ box.innerHTML='<div style="color:var(--muted);font-size:12px">暂无主动推送规则</div>'; return; }
+      var schedMap={daily:'每天',workdays:'工作日',weekly:'每周',interval:'每间隔'};
+      var typeMap={kickoff:'开工重点',plan_tracking:'计划追踪',wrap:'收工对账',custom_prompt:'自定义'};
+      box.innerHTML='';
+      list.forEach(function(j){
+        var row=document.createElement('div');
+        row.style.cssText='padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap';
+        var left=document.createElement('div');
+        left.innerHTML='<b>'+escHtml(j.name)+'</b> <span style="font-size:11px;padding:2px 7px;border-radius:8px;background:var(--paper);border:1px solid var(--line);margin-left:6px">'+escHtml((schedMap[j.schedule_type]||j.schedule_type)+' '+(j.schedule_type==='interval'?(j.interval_min+'分钟'):(j.run_time||'')))+'</span>'
+          +' <span style="font-size:11px;color:var(--muted);margin-left:6px">'+escHtml(typeMap[j.job_type]||j.job_type)+' · '+(j.enabled?'已开启':'已关闭')+'</span>'
+          +'<div style="font-size:11px;color:var(--muted);margin-top:4px">上次执行：'+(j.last_run_at?escHtml(j.last_run_at.slice(0,16).replace('T',' ')+' ('+(j.last_status||'')+')'):'尚未执行')+(j.last_error?(' · '+escHtml(j.last_error)):'')+'</div>';
+        var acts=document.createElement('div'); acts.style.cssText='display:flex;gap:6px;flex-wrap:wrap';
+        function mkBtn(txt, fn, col){
+          var b=document.createElement('button'); b.textContent=txt;
+          b.style.cssText='padding:5px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:'+(col||'var(--ink)')+';cursor:pointer;font-size:12px';
+          b.onclick=fn; acts.appendChild(b);
+        }
+        mkBtn(j.enabled?'停用':'启用', function(){
+          wbApi('/proactive/jobs/'+encodeURIComponent(j.id),{method:'PATCH',body:JSON.stringify({enabled:j.enabled?0:1})})
+            .then(function(){ loadProactiveJobs(); }).catch(function(e){ toast(e.message,true); });
+        });
+        mkBtn('编辑', function(){ openJobEditor(j); });
+        mkBtn('立即试发', function(){
+          toast('正在生成并推送…');
+          wbApi('/proactive/jobs/'+encodeURIComponent(j.id)+'/run',{method:'POST',body:'{}'})
+            .then(function(r){ toast(r.ok?(r.skipped?('已跳过：'+(r.reason||'')):'✓ 推送已发出'):('推送失败：'+(r.error||'')), !r.ok); loadProactiveJobs(); loadWechatStatus(); })
+            .catch(function(e){ toast(e.message,true); });
+        }, 'var(--sage)');
+        mkBtn('删除', function(){
+          if(!window.confirm('确认删除规则「'+j.name+'」？')) return;
+          wbApi('/proactive/jobs/'+encodeURIComponent(j.id),{method:'DELETE'}).then(function(){ loadProactiveJobs(); }).catch(function(e){ toast(e.message,true); });
+        }, 'var(--terra)');
+        row.appendChild(left); row.appendChild(acts); box.appendChild(row);
+      });
+    }).catch(function(){});
+    if(logBox){
+      wbApi('/proactive/logs?limit=15').then(function(logs){
+        if(!Array.isArray(logs)||!logs.length){ logBox.textContent='暂无推送记录'; return; }
+        logBox.innerHTML=logs.map(function(l){
+          return '<div>'+escHtml((l.ts||'').slice(0,16).replace('T',' '))+' · <b>'+escHtml(l.job_name||l.channel)+'</b> ['+escHtml(l.status)+'] '+escHtml((l.error||l.preview||'').slice(0,90))+'</div>';
+        }).join('');
+      }).catch(function(){});
+    }
+  }
+  function openJobEditor(j){
+    editingJobId = j ? j.id : null;
+    $('pjName').value = j ? (j.name||'') : '';
+    $('pjType').value = j ? (j.job_type||'kickoff') : 'plan_tracking';
+    $('pjSched').value = j ? (j.schedule_type||'daily') : 'daily';
+    $('pjTime').value = j ? (j.run_time||'10:00') : '10:00';
+    $('pjPrompt').value = j ? (j.prompt_md||'') : '';
+    $('proactiveJobEditor').style.display='block';
+  }
+  function initWechatProactiveUI(){
+    var qrBtn=$('wxQrBtn'), testBtn=$('wxTestBtn'), tgBtn=$('wxToggleBtn'), outBtn=$('wxLogoutBtn');
+    if(qrBtn) qrBtn.onclick=function(){
+      if(wxQrTimer){ clearInterval(wxQrTimer); wxQrTimer=null; }
+      $('wxMsg').textContent='正在获取微信二维码…';
+      wbApi('/wechat/qr/start',{method:'POST',body:'{}'}).then(function(r){
+        $('wxQrSvg').innerHTML=r.qrcode_svg||'';
+        $('wxQrHint').textContent='请用个人微信扫一扫上方二维码并在手机上确认登录';
+        $('wxQrBox').style.display='block';
+        $('wxMsg').textContent='等待扫码…';
+        var qcode=r.qrcode, tries=0;
+        wxQrTimer=setInterval(function(){
+          tries++;
+          if(tries>90){ clearInterval(wxQrTimer); wxQrTimer=null; $('wxQrHint').textContent='二维码已过期，请重新点击获取。'; return; }
+          wbApi('/wechat/qr/status?qrcode='+encodeURIComponent(qcode)).then(function(st){
+            if(st.status==='scaned') $('wxQrHint').textContent='已扫码，请在手机微信上点击「确认登录」…';
+            else if(st.status==='confirmed'){
+              clearInterval(wxQrTimer); wxQrTimer=null;
+              $('wxQrBox').style.display='none';
+              $('wxMsg').textContent='✓ 微信已绑定并上线！请先在微信给大管家发一句话激活推送会话。';
+              loadWechatStatus();
+            } else if(st.status==='expired'){
+              clearInterval(wxQrTimer); wxQrTimer=null;
+              $('wxQrHint').textContent='二维码已过期，请重新点击获取。';
+            }
+          }).catch(function(){});
+        }, 2000);
+      }).catch(function(e){ $('wxMsg').textContent='获取失败：'+e.message; });
+    };
+    if(testBtn) testBtn.onclick=function(){
+      $('wxMsg').textContent='正在发送测试推送…';
+      wbApi('/wechat/test',{method:'POST',body:JSON.stringify({text:'【潮汐】测试推送成功，个人微信大管家 24×7 云端在线。'})})
+        .then(function(r){ $('wxMsg').textContent=r.ok?'✓ 已发送到你的微信':('失败：'+(r.error||'')); loadWechatStatus(); loadProactiveJobs(); })
+        .catch(function(e){ $('wxMsg').textContent='失败：'+e.message; });
+    };
+    if(tgBtn) tgBtn.onclick=function(){
+      var curEn = tgBtn.getAttribute('data-en')==='1';
+      wbApi('/wechat/toggle',{method:'POST',body:JSON.stringify({enabled:!curEn})})
+        .then(function(){ loadWechatStatus(); }).catch(function(e){ toast(e.message,true); });
+    };
+    if(outBtn) outBtn.onclick=function(){
+      if(!window.confirm('确认解绑个人微信？解绑后将停止微信收发与主动推送。')) return;
+      wbApi('/wechat/logout',{method:'POST',body:'{}'}).then(function(){ loadWechatStatus(); }).catch(function(e){ toast(e.message,true); });
+    };
+    var addBtn=$('jobAddBtn'), pjSave=$('pjSave'), pjCancel=$('pjCancel');
+    if(addBtn) addBtn.onclick=function(){ openJobEditor(null); };
+    if(pjCancel) pjCancel.onclick=function(){ $('proactiveJobEditor').style.display='none'; };
+    if(pjSave) pjSave.onclick=function(){
+      var body={name:$('pjName').value.trim(), job_type:$('pjType').value, schedule_type:$('pjSched').value, run_time:$('pjTime').value.trim(), prompt_md:$('pjPrompt').value};
+      if(!body.name){ toast('请填写规则名称',true); return; }
+      var path = editingJobId ? ('/proactive/jobs/'+encodeURIComponent(editingJobId)) : '/proactive/jobs';
+      wbApi(path,{method:editingJobId?'PATCH':'POST',body:JSON.stringify(body)})
+        .then(function(){ $('proactiveJobEditor').style.display='none'; toast('已保存'); loadProactiveJobs(); })
+        .catch(function(e){ toast(e.message,true); });
+    };
   }
   function loadAIConfig(){
     if(!$('aiBaseUrl')) return;
@@ -3774,7 +3962,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     if(view==='keys') loadKeys();
     if(view==='skills') loadSkills();
     if(view==='aiconfig') loadAIConfig();
-    if(view==='agentadmin'){ loadPrompts(); loadKitSkills(); }
+    if(view==='agentadmin'){ loadPrompts(); loadKitSkills(); loadWechatStatus(); loadProactiveJobs(); }
   }
 
   function initFeaturePages(){

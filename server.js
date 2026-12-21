@@ -10,6 +10,8 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
+const { createMcpHandler } = require('./lib/mcp');
+const { createWechatProactiveManager } = require('./lib/wechat_proactive');
 
 const ROOT = __dirname;
 const DB_PATH = process.env.WB_DB_PATH || path.join(ROOT, 'data', 'workboard.db');
@@ -614,6 +616,7 @@ const AGENT_TOOLS = [
   // 快捷业务动作
   {name:'start_day', desc:'开工：实时计算今日 TOP3、逾期/顺延/今日/近期完整盘面（每条附带 record_id）。', params:{}},
   {name:'review_day', desc:'收工复盘：返回今日计划 vs 实际时间投入对账与时间分布。', params:{}},
+  {name:'plan_tracking', desc:'实时追踪今日计划完成情况：完成率、已完成/已投入未标完成/尚未启动（P0 预警）与到期逾期清单。', params:{}},
   {name:'search_history', desc:'跨表自然语言检索历史记录（按日期/关键词/类型查 task/time/inbox/review/week）。', params:{question:'检索问句或关键词'}},
   // 系统管理
   {name:'list_keys', desc:'列出 APP Key（id/权限/备注/状态）。', params:{}},
@@ -640,7 +643,7 @@ const TOOL_STATUS_LABEL = {
   list_records:'正在查询记录…', find_task:'正在查找任务…', search_history:'正在检索历史记录…',
   add_records:'正在写入记录…', add_record:'正在写入记录…', mark_done:'正在标记完成…',
   update_record:'正在更新记录…', batch_update_records:'正在批量更新记录…', delete_record:'正在准备删除确认…',
-  start_day:'正在汇总今日开工盘面…', review_day:'正在核对今日收工数据…',
+  start_day:'正在汇总今日开工盘面…', review_day:'正在核对今日收工数据…', plan_tracking:'正在追踪今日计划完成进度…',
   list_keys:'正在查询 APP Key…', create_key:'正在生成 APP Key…', revoke_key:'正在准备吊销确认…',
   list_skills:'正在查看技能列表…', get_skill:'正在读取技能…', create_skill_draft:'正在起草技能草稿…',
   create_skill:'正在创建技能…', update_skill:'正在更新技能…', delete_skill:'正在准备删除技能确认…',
@@ -706,6 +709,9 @@ const OPENAI_AGENT_TOOLS = [
     parameters:{ type:'object', properties:{} } } },
   { type:'function', function:{ name:'review_day',
     description:'收工复盘：对账今日计划任务与实际时间记录投入、汇总今日总时长与时间去向。',
+    parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'plan_tracking',
+    description:'实时追踪今日计划完成情况：汇总完成率、已投入时间但未标完成的任务、尚未启动的计划（含 P0 预警）与到期逾期项。',
     parameters:{ type:'object', properties:{} } } },
   { type:'function', function:{ name:'list_skills', description:'列出所有 Agent 技能（名称/描述/状态）。', parameters:{ type:'object', properties:{} } } },
   { type:'function', function:{ name:'get_skill', description:'读取某个技能的完整正文。', parameters:{ type:'object', properties:{ name:{ type:'string' } }, required:['name'] } } },
@@ -1016,7 +1022,19 @@ async function executeTool(name, args, ctx){
       if(!items.length) throw new Error('缺少 items');
       const r=agentRecord({target:t, items}, rawMessage);
       const aids=r.created.map(x=>x._audit_id).filter(Boolean);
-      return {ok:r.created.length>0,table:t,created:r.created,errors:r.errors,audit_ids:aids,audit_id:aids[0]};
+      const out={ok:r.created.length>0,table:t,created:r.created,errors:r.errors,audit_ids:aids,audit_id:aids[0]};
+      // 写入时间记录或任务后，附带今日计划完成进度快照，便于 Agent 顺手追踪闭环
+      if((t==='time' || t==='task') && r.created.length){
+        try {
+          const tr=computePlanTracking();
+          out.plan_progress={
+            今日计划总数:tr.今日计划总数, 已完成数:tr.已完成数,
+            完成率百分比:tr.完成率百分比, 今日累计投入分钟:tr.今日累计投入分钟,
+            已投入未标完成:tr.已投入未标完成.slice(0,5)
+          };
+        } catch(_) {}
+      }
+      return out;
     }
     case 'add_record': {
       const t=normalizeTableName(a.table||'');
@@ -1115,6 +1133,7 @@ async function executeTool(name, args, ctx){
       };
     }
     case 'review_day': { return computeReview(); }
+    case 'plan_tracking': { return computePlanTracking(); }
     case 'search_history': {
       const r=historySearch(String(a.question||''));
       return r?{条件:r.params,命中:r.found,数据:r.text.slice(0,6000),items:r.items||[]}:{未命中:true,items:[]};
@@ -1514,6 +1533,37 @@ function computeReview(){
     时间记录数:times.length,
     总时长分钟:Math.round(totalMin),
     一句话:'今日计划 '+planned.length+' 项（已完成 '+plannedDone+' 项、未完成 '+plannedOpen+' 项），其中 '+matched+' 项有时间投入；记录 '+times.length+' 段、共 '+Math.round(totalMin)+' 分钟。'
+  };
+}
+
+// 今日计划完成情况追踪：聚焦「计划 vs 实际进展 + 未启动预警 + 已投入待确认完成」
+function computePlanTracking(){
+  const today = dateToday();
+  const rv = computeReview();
+  const k = computeKickoff();
+  const doneList = rv.对账.filter(x => x.已完成);
+  const inProgressOrLogged = rv.对账.filter(x => !x.已完成 && (x.有记录 || x.状态 === '进行中'));
+  const loggedNotDone = rv.对账.filter(x => !x.已完成 && x.有记录);
+  const notStarted = rv.对账.filter(x => !x.已完成 && !x.有记录 && x.状态 !== '进行中')
+    .sort((a,b) => (PRI_RANK[a.优先级] ?? 9) - (PRI_RANK[b.优先级] ?? 9));
+  const rate = rv.今日计划数 ? Math.round((rv.今日计划已完成 / rv.今日计划数) * 100) : 0;
+  return {
+    日期: today,
+    星期: weekdayStr(today),
+    今日计划总数: rv.今日计划数,
+    已完成数: rv.今日计划已完成,
+    完成率百分比: rate,
+    进行中或已投入数: inProgressOrLogged.length,
+    已投入未标完成数: loggedNotDone.length,
+    尚未启动数: notStarted.length,
+    到期逾期未完数: k.总表.逾期未完成,
+    今日累计投入分钟: rv.总时长分钟,
+    已完成: doneList,
+    进行中或已投入: inProgressOrLogged,
+    已投入未标完成: loggedNotDone,
+    未启动: notStarted,
+    到期逾期: k.延期事项.slice(0, 15),
+    摘要: `今日计划 ${rv.今日计划数} 项：已完成 ${rv.今日计划已完成} 项（${rate}%），进行中/有时间投入 ${inProgressOrLogged.length} 项，尚未启动 ${notStarted.length} 项；今日已记录时间 ${rv.总时长分钟} 分钟；到期逾期未完 ${k.总表.逾期未完成} 项。`
   };
 }
 
@@ -2966,19 +3016,112 @@ async function handle(req,res){
     return json(res,200,resp);
   }
 
-  // 开放 API（X-API-Key）
+  // ===== 标准 Remote MCP Server（Streamable HTTP, MCP 2025-03-26）=====
+  if (p==='/api/mcp'){
+    return await mcpHandler.handleHttp(req, res, u);
+  }
+
+  // ===== 个人微信 iLink 网关 & 主动推送管理（需 JWT）=====
+  if (p==='/api/wechat/status' && method==='GET'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    return json(res,200,wechatManager.getStatus());
+  }
+  if (p==='/api/wechat/qr/start' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    try{ return json(res,200,await wechatManager.startQrLogin()); }
+    catch(e){ return json(res,502,{ok:false,detail:String(e.message||e)}); }
+  }
+  if (p==='/api/wechat/qr/status' && method==='GET'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    try{ return json(res,200,await wechatManager.pollQrStatus(u.searchParams.get('qrcode')||'')); }
+    catch(e){ return json(res,502,{ok:false,detail:String(e.message||e)}); }
+  }
+  if (p==='/api/wechat/toggle' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const b=await readBody(req);
+    const en = b.enabled ? 1 : 0;
+    wechatManager.saveConfig({enabled:en, status: en ? 'online' : 'paused'});
+    if(en) wechatManager.startPollLoop(); else wechatManager.stopPollLoop();
+    return json(res,200,wechatManager.getStatus());
+  }
+  if (p==='/api/wechat/logout' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    wechatManager.stopPollLoop();
+    wechatManager.saveConfig({enabled:0, bot_token:'', ilink_bot_id:'', ilink_user_id:'', get_updates_buf:'', context_token:'', status:'unbound', last_error:''});
+    audit('wechat','wechat_logout','wechat_config','1','');
+    return json(res,200,wechatManager.getStatus());
+  }
+  if (p==='/api/wechat/test' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const b=await readBody(req);
+    const txt=String(b.text||'【潮汐】测试推送成功，个人微信大管家已在线。').trim();
+    const r=await wechatManager.pushProactiveText(txt,'manual_test','','手动测试推送');
+    return json(res,200,r);
+  }
+  if (p==='/api/proactive/jobs' && method==='GET'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    return json(res,200,wechatManager.listJobs());
+  }
+  if (p==='/api/proactive/jobs' && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    try{ return json(res,200,wechatManager.upsertJob(await readBody(req))); }
+    catch(e){ return json(res,400,{detail:String(e.message||e)}); }
+  }
+  if (p.startsWith('/api/proactive/jobs/') && method==='PATCH'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const id=safeDecode(p.split('/')[4]);
+    if(!id) return json(res,400,{detail:'参数非法'});
+    try{ return json(res,200,wechatManager.upsertJob(await readBody(req), id)); }
+    catch(e){ return json(res,400,{detail:String(e.message||e)}); }
+  }
+  if (p.startsWith('/api/proactive/jobs/') && p.endsWith('/run') && method==='POST'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const id=safeDecode(p.split('/')[4]);
+    if(!id) return json(res,400,{detail:'参数非法'});
+    try{ return json(res,200,await wechatManager.runJobNow(id)); }
+    catch(e){ return json(res,400,{ok:false,detail:String(e.message||e)}); }
+  }
+  if (p.startsWith('/api/proactive/jobs/') && method==='DELETE'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    const id=safeDecode(p.split('/')[4]);
+    if(!id) return json(res,400,{detail:'参数非法'});
+    return wechatManager.deleteJob(id) ? json(res,200,{deleted:1}) : json(res,404,{detail:'任务不存在'});
+  }
+  if (p==='/api/proactive/logs' && method==='GET'){
+    if(!auth(req)) return json(res,401,{detail:'未登录'});
+    return json(res,200,wechatManager.listLogs(u.searchParams.get('limit')||'30'));
+  }
+
+  // 开放 API（X-API-Key，支持 GET/POST/PATCH/DELETE）
   if (p.startsWith('/api/external/v1/')){
-    const t=safeDecode(p.split('/')[4]);
+    const seg=p.split('/').filter(Boolean); // api external v1 [table] [rid?]
+    const t=safeDecode(seg[3]);
+    const rid=seg[4]!==undefined ? safeDecode(seg[4]) : undefined;
+    if(seg[4]!==undefined && rid===null) return json(res,400,{detail:'路径参数非法'});
     if(!t || !TABLES.includes(t)) return json(res,400,{detail:'未知表'});
     const scope=apiKeyScope(req);
     if(!scope) return json(res,401,{detail:'缺少或无效 X-API-Key'});
-    if(method==='GET'){
+    if(method==='GET' && !rid){
       const pg=clampPagination(u.searchParams.get('page'), u.searchParams.get('size'));
       return json(res,200,listRecords(t,{page:pg.page,size:pg.size,sort:u.searchParams.get('sort'),order:u.searchParams.get('order')||'desc'}));
     }
-    if(method==='POST'){
+    if(method==='GET' && rid){
+      const row=db.prepare(`SELECT * FROM ${q(t)} WHERE record_id=?`).get(rid);
+      return row ? json(res,200,Object.assign({},row,{_id:row['record_id']})) : json(res,404,{detail:'记录不存在'});
+    }
+    if(method==='POST' && !rid){
       if(scope!=='write') return json(res,403,{detail:'该 Key 无写权限'});
       return json(res,200,addRecord(t,await readBody(req),'external'));
+    }
+    if(method==='PATCH' && rid){
+      if(scope!=='write') return json(res,403,{detail:'该 Key 无写权限'});
+      const r=updateRecord(t,rid,await readBody(req),'external');
+      return r ? json(res,200,r) : json(res,404,{detail:'记录不存在'});
+    }
+    if(method==='DELETE' && rid){
+      if(scope!=='write') return json(res,403,{detail:'该 Key 无写权限'});
+      const r=deleteRecord(t,rid,'external');
+      return r ? json(res,200,r) : json(res,404,{detail:'记录不存在'});
     }
   }
 
@@ -2987,6 +3130,7 @@ async function handle(req,res){
     if(!auth(req)) return json(res,401,{detail:'未登录'});
     // 特殊路由必须在表白名单校验之前：否则 seg[2]='meta'/'stats' 被误判未知表
     if(p==='/api/v1/meta/tables'&&method==='GET') return json(res,200,metaTables());
+    if(p==='/api/v1/plan-tracking'&&method==='GET') return json(res,200,computePlanTracking());
     if(p==='/api/v1/stats'&&method==='GET'){
       const s={}; TABLES.forEach(x=>s[x]=db.prepare(`SELECT count(*) n FROM ${q(x)}`).get().n); return json(res,200,s);
     }
@@ -3646,6 +3790,18 @@ setInterval(() => {
     if (tNow - v.ts > AGENT_IDEM_TTL_MS) agentIdemCache.delete(k);
   }
 }, 60000).unref();
+
+// ---------- 初始化云端微信 iLink 网关、主动推送调度器与标准 MCP 服务 ----------
+const wechatManager = createWechatProactiveManager({
+  db, now, tzParts, dateToday,
+  computeKickoff, computeWrap, computePlanTracking,
+  processAgentChat, renderWithSkill, audit,
+  autoStart: process.env.WB_DISABLE_BG !== '1'
+});
+const mcpHandler = createMcpHandler({
+  executeTool, computePlanTracking, processAgentChat,
+  wechatManager, readBody, json, auth, apiKeyScope, db, sha
+});
 
 const server=http.createServer((req,res)=>{
   if(rateLimited(req)) return json(res,429,{detail:'请求过于频繁，请稍后再试'});

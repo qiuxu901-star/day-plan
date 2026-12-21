@@ -404,6 +404,7 @@ function startServer(port, dbPath, extraEnv) {
         WB_JWT_SECRET: 'test-jwt-secret-xyz',
         WB_RATE_LIMIT: '500',
         WB_LOGIN_RATE_LIMIT: '50',
+        WB_DISABLE_BG: '1',
         TZ: 'UTC', // 故意设宿主机 TZ=UTC 验证代码不依赖系统时区，仍按 Asia/Shanghai 工作！
       }, extraEnv || {}),
       stdio: ['ignore', 'pipe', 'pipe']
@@ -1255,6 +1256,83 @@ async function main() {
       assert.strictEqual(retryRes.json.requeued, 1);
       const pendAfterRetry = (await reqJson(apiBase, '/api/sync/pending', { headers: authHdr })).json;
       assert(pendAfterRetry.some(x => x.id === targetQ.id), 'retry-failed 后队列项未回到 pending');
+    });
+
+    await test('云端标准 MCP Server (Streamable HTTP) + 计划追踪 + 主动推送规则 + 外部API PATCH/DELETE', async () => {
+      // 1) 生成只读 & 可写两把 APP Key
+      const kRead = (await reqJson(apiBase, '/api/keys', { method: 'POST', headers: authHdr, body: { scope: 'read', note: 'mcp-read' } })).json.key;
+      const kWrite = (await reqJson(apiBase, '/api/keys', { method: 'POST', headers: authHdr, body: { scope: 'write', note: 'mcp-arthur' } })).json.key;
+      assert(kRead && kWrite);
+
+      // 2) MCP initialize + tools/list 权限隔离（read 仅见只读工具，write 见全部 15 个）
+      const initRes = await reqJson(apiBase, '/api/mcp?key=' + encodeURIComponent(kWrite), {
+        method: 'POST', body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'arthur-test', version: '1.0' } } }
+      });
+      assert.strictEqual(initRes.status, 200);
+      assert.strictEqual(initRes.json.result.protocolVersion, '2025-03-26');
+
+      const listRead = await reqJson(apiBase, '/api/mcp', {
+        method: 'POST', headers: { 'X-API-Key': kRead }, body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }
+      });
+      const readToolNames = listRead.json.result.tools.map(t => t.name);
+      assert(readToolNames.includes('tide_plan_tracking') && !readToolNames.includes('tide_add_records'), 'read Key 暴露了写工具');
+
+      const listWrite = await reqJson(apiBase, '/api/mcp', {
+        method: 'POST', headers: { 'X-API-Key': kWrite }, body: { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }
+      });
+      assert(listWrite.json.result.tools.length >= 14, 'write Key 工具数量不足');
+
+      // 3) read Key 调写工具返回 isError=true 权限拒绝
+      const denyCall = await reqJson(apiBase, '/api/mcp', {
+        method: 'POST', headers: { 'X-API-Key': kRead },
+        body: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', items: [{ '任务名称': '不应写入' }] } } }
+      });
+      assert.strictEqual(denyCall.json.result.isError, true);
+
+      // 4) write Key 通过 MCP 新增今日计划 + 记时间并验证返回 plan_progress + 调 tide_plan_tracking + 外部API PATCH/DELETE
+      const addTaskMcp = await reqJson(apiBase, '/api/mcp?key=' + encodeURIComponent(kWrite), {
+        method: 'POST',
+        body: { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', items: [{ '任务名称': 'MCP闭环测试任务', '优先级': 'P0' }] } } }
+      });
+      assert.strictEqual(addTaskMcp.json.result.isError, false);
+      const addTaskPayload = JSON.parse(addTaskMcp.json.result.content[0].text);
+      const mcpRid = addTaskPayload.created[0].record_id;
+      assert(addTaskPayload.plan_progress && addTaskPayload.plan_progress.今日计划总数 >= 1, 'add_records 未附带 plan_progress');
+
+      const trackMcp = await reqJson(apiBase, '/api/mcp?key=' + encodeURIComponent(kWrite), {
+        method: 'POST',
+        body: { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'tide_plan_tracking', arguments: {} } }
+      });
+      const trData = JSON.parse(trackMcp.json.result.content[0].text);
+      assert(trData.今日计划总数 >= 1 && typeof trData.摘要 === 'string', 'tide_plan_tracking 数据异常');
+
+      // 外部 REST API PATCH & DELETE
+      const extPatch = await reqJson(apiBase, '/api/external/v1/task/' + mcpRid, {
+        method: 'PATCH', headers: { 'X-API-Key': kWrite }, body: { '状态': '进行中' }
+      });
+      assert.strictEqual(extPatch.status, 200);
+      const extDel = await reqJson(apiBase, '/api/external/v1/task/' + mcpRid, {
+        method: 'DELETE', headers: { 'X-API-Key': kWrite }
+      });
+      assert.strictEqual(extDel.status, 200);
+
+      // 5) 主动推送默认规则验证（10:00 开工 / 14:30 计划追踪 / 18:30 收工）+ CRUD + QR SVG 验证
+      const jobs = (await reqJson(apiBase, '/api/proactive/jobs', { headers: authHdr })).json;
+      assert(jobs.some(j => j.run_time === '10:00' && j.job_type === 'kickoff'), '缺少 10:00 开工规则');
+      assert(jobs.some(j => j.run_time === '14:30' && j.job_type === 'plan_tracking'), '缺少 14:30 计划追踪规则');
+      assert(jobs.some(j => j.run_time === '18:30' && j.job_type === 'wrap'), '缺少 18:30 收工规则');
+
+      const customJob = (await reqJson(apiBase, '/api/proactive/jobs', {
+        method: 'POST', headers: authHdr,
+        body: { name: '测试自定义追踪', job_type: 'plan_tracking', schedule_type: 'daily', run_time: '16:00', prompt_md: '追踪测试' }
+      })).json;
+      assert(customJob.id);
+      const delJob = await reqJson(apiBase, '/api/proactive/jobs/' + customJob.id, { method: 'DELETE', headers: authHdr });
+      assert.strictEqual(delJob.status, 200);
+
+      const { qrToSvg } = require(path.join(REPO, 'lib', 'qrcode'));
+      const svg = qrToSvg('https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=test123&bot_type=3', 220);
+      assert(svg.startsWith('<svg') && svg.includes('viewBox'), 'QR SVG 格式异常');
     });
 
     // ==================== 前端 JSDOM 交互回归测试 ====================
