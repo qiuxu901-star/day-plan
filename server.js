@@ -92,6 +92,35 @@ function nextMonthFirst(year, month){
 }
 function dateToday(){ return localDateStr(new Date()); }
 function dateTomorrow(){ return addDaysStr(dateToday(), 1); }
+function normalizeRelDate(v){
+  const s = String(v==null?'':v).trim();
+  if (!s) return s;
+  if (s === '今天' || s === '今日') return dateToday()+'T00:00:00Z';
+  if (s === '明天' || s === '明日') return dateTomorrow()+'T00:00:00Z';
+  if (s === '后天') return addDaysStr(dateToday(), 2)+'T00:00:00Z';
+  if (s === '昨天' || s === '昨日') return addDaysStr(dateToday(), -1)+'T00:00:00Z';
+  if (s === '前天') return addDaysStr(dateToday(), -2)+'T00:00:00Z';
+  if (!/T/.test(s) && /^\d{4}-\d{1,2}-\d{1,2}/.test(s)) {
+    const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}T00:00:00Z`;
+  }
+  return s;
+}
+function normalizeTableName(raw){
+  const s = String(raw||'').trim();
+  const low = s.toLowerCase();
+  const map = {
+    task:'task', tasks:'task', '任务':'task', '任务表':'task',
+    time:'time', times:'time', '时间':'time', '时间表':'time', '时间记录':'time',
+    inbox:'inbox', inboxes:'inbox', '收集':'inbox', '收集箱':'inbox',
+    review:'review', reviews:'review', '复盘':'review', '复盘表':'review',
+    week:'week', weeks:'week', '周计划':'week', '周计划表':'week',
+    milestone:'milestone', milestones:'milestone', '阶段':'milestone', '阶段表':'milestone',
+    log:'log', logs:'log', '日志':'log', '留痕':'log', '留痕表':'log',
+    subtask:'subtask', subtasks:'subtask', '子任务':'subtask', '子任务表':'subtask'
+  };
+  return map[low] || map[s] || low;
+}
 
 // ---------- 启动自动迁移：兼容线上 5 列空壳 subtask 表及补齐 field_meta ----------
 const SUBTASK_SCHEMA = [
@@ -398,17 +427,49 @@ function listRecords(table, opt){
   Object.entries(opt.filters||{}).forEach(([k,v])=>{
     if (!c.includes(k)) return;
     if (v && typeof v==='object' && v.op){
+      if (v.op === 'date_eq') {
+        where.push(`substr(${q(k)},1,10) = ?`);
+        params.push(String(v.value||'').slice(0,10));
+        return;
+      }
+      if (v.op === 'date_gte') {
+        where.push(`substr(${q(k)},1,10) >= ?`);
+        params.push(String(v.value||'').slice(0,10));
+        return;
+      }
+      if (v.op === 'date_lte') {
+        where.push(`substr(${q(k)},1,10) <= ?`);
+        params.push(String(v.value||'').slice(0,10));
+        return;
+      }
+      if (v.op === 'ne_or_null') {
+        where.push(`(${q(k)} IS NULL OR ${q(k)} != ?)`);
+        params.push(v.value);
+        return;
+      }
       const ops = {eq:'=',ne:'!=',gt:'>',lt:'<',gte:'>=',lte:'<=',contains:'LIKE'};
       if (!ops[v.op]) return;
       where.push(`${q(k)} ${ops[v.op]} ?`);
       params.push(v.op==='contains'?`%${v.value}%`:v.value);
     } else { where.push(`${q(k)} = ?`); params.push(v); }
   });
+  if (opt.keyword && String(opt.keyword).trim()) {
+    const kws = String(opt.keyword).trim().split(/\s+/).filter(Boolean);
+    const textCols = c.filter(x => !META_COLS.has(x) && /名称|内容|事项|备注|完成|困难|计划|目标|总结|结果|标签|负责人|说明|详情|对象/.test(x));
+    if (kws.length && textCols.length) {
+      kws.forEach(term => {
+        where.push('(' + textCols.map(col => `${q(col)} LIKE ?`).join(' OR ') + ')');
+        textCols.forEach(() => params.push('%' + term + '%'));
+      });
+    }
+  }
   const wsql = where.length ? ' WHERE '+where.join(' AND ') : '';
   let orderSql = '';
   if (opt.sort && c.includes(opt.sort)){
     const dir = String(opt.order||'desc').trim().toLowerCase() === 'asc' ? 'ASC' : 'DESC';
     orderSql = ` ORDER BY ${q(opt.sort)} ${dir}`;
+  } else if (opt.defaultLatest) {
+    orderSql = ' ORDER BY rowid DESC';
   }
   const pg = clampPagination(opt.page, opt.size);
   const total = db.prepare(`SELECT count(*) n FROM ${q(table)}${wsql}`).get(...params).n;
@@ -542,36 +603,126 @@ function maskKey(k){
 // 设计：LLM 只负责选工具+填参数；所有参数校验、字段白名单、写库、审计都在代码里。
 const AGENT_TOOLS = [
   // 8 张业务表：查询与 CRUD
-  {name:'list_records', desc:'查询任意业务表的记录。可按字段过滤、排序、分页。', params:{table:'task|time|inbox|review|week|milestone|log|subtask', filters:'对象{字段名:值}', limit:'数字,默认50', sort:'字段名'}},
-  {name:'add_record', desc:'新增一条业务记录（任务/时间/收集箱/复盘/周计划/阶段等）。', params:{table:'表名', fields:'对象{中文字段名:值}'}},
-  {name:'mark_done', desc:'按任务名称（可以只说关键词）把某个任务标记为已完成。最常用：用户说"把XX标记为完成/标成已完成/做完XX了"。', params:{keyword:'任务名称或其中几个字'}},
-  {name:'find_task', desc:'按名称关键词找到任务并返回 record_id，用于后续修改。', params:{keyword:'任务名称关键词'}},
-  {name:'update_record', desc:'按 record_id 修改一条业务记录的字段（改状态/改日期/改优先级等）。', params:{table:'表名', record_id:'记录ID', fields:'对象{字段名:值}'}},
-  {name:'delete_record', desc:'删除一条业务记录。不可撤销的删除不会自动执行——需用户确认。', params:{table:'表名', record_id:'记录ID'}},
+  {name:'list_records', desc:'查询任意业务表的记录（默认按最新倒序）。支持 filters（含 状态:"未完成" 与日期 YYYY-MM-DD）、keyword 关键词搜索、sort 排序。', params:{table:'task|time|inbox|review|week|milestone|log|subtask', filters:'对象{字段名:值}', keyword:'关键词', limit:'数字,默认30', sort:'字段名', order:'desc|asc'}},
+  {name:'add_records', desc:'批量或单条新增业务记录（任务/时间/收集箱/复盘/周计划/阶段/子任务）。支持一次传多条 items，自动无损保留全部细节与归一化日期时长。', params:{table:'task|time|inbox|review|week|milestone|log|subtask', items:'数组[{中文字段名:值}]'}},
+  {name:'add_record', desc:'新增单条业务记录（同 add_records，传单条 fields）。', params:{table:'表名', fields:'对象{中文字段名:值}'}},
+  {name:'mark_done', desc:'把任务标记为已完成。优先使用已知的 record_id 或 record_ids 数组；未知 ID 时可用 keyword 关键词模糊匹配。', params:{record_id:'单个任务ID(可选)', record_ids:'多个任务ID数组(可选)', keyword:'任务名称关键词(可选)'}},
+  {name:'find_task', desc:'按名称/备注/负责人关键词模糊搜索任务并返回完整字段与 record_id（未完成优先）。', params:{keyword:'任务名称关键词'}},
+  {name:'update_record', desc:'按 record_id 修改一条业务记录的字段（改状态/改日期/改优先级/改负责人/改备注等）。', params:{table:'表名', record_id:'记录ID', fields:'对象{字段名:值}'}},
+  {name:'batch_update_records', desc:'一次批量修改多条记录的字段（如批量改期、批量改优先级、批量改负责人），支持一键撤销。', params:{table:'表名', updates:'数组[{record_id:"ID", fields:{字段名:值}}]'}},
+  {name:'delete_record', desc:'删除一条业务记录（系统自动弹出确认卡片，用户确认后才会真实删除）。', params:{table:'表名', record_id:'记录ID'}},
   // 快捷业务动作
-  {name:'start_day', desc:'开工：返回 TOP3 与盘面。', params:{}},
-  {name:'review_day', desc:'收工复盘：返回对账与时间分布。', params:{}},
-  {name:'search_history', desc:'自然语言查历史：自动解析日期/关键词/类型。', params:{question:'用户原话'}},
+  {name:'start_day', desc:'开工：实时计算今日 TOP3、逾期/顺延/今日/近期完整盘面（每条附带 record_id）。', params:{}},
+  {name:'review_day', desc:'收工复盘：返回今日计划 vs 实际时间投入对账与时间分布。', params:{}},
+  {name:'search_history', desc:'跨表自然语言检索历史记录（按日期/关键词/类型查 task/time/inbox/review/week）。', params:{question:'检索问句或关键词'}},
   // 系统管理
   {name:'list_keys', desc:'列出 APP Key（id/权限/备注/状态）。', params:{}},
   {name:'create_key', desc:'生成 APP Key。明文只返回一次。', params:{scope:'read|write', note:'用途'}},
-  {name:'revoke_key', desc:'吊销 APP Key。', params:{id:'Key ID'}},
-  {name:'list_skills', desc:'列出所有技能（名称/描述/来源）。', params:{}},
+  {name:'revoke_key', desc:'吊销 APP Key（需用户确认）。', params:{id:'Key ID'}},
+  {name:'list_skills', desc:'列出所有技能（名称/描述/来源/状态）。', params:{}},
   {name:'get_skill', desc:'读取某个技能的完整正文。', params:{name:'技能名'}},
+  {name:'create_skill_draft', desc:'起草新技能草稿给用户预览确认（不直接写库）。', params:{name:'kebab-case英文名', description:'触发描述', content_md:'完整SKILL.md正文'}},
   {name:'create_skill', desc:'新建技能（SKILL.md 格式）。', params:{name:'kebab-case', description:'触发描述', content:'SKILL.md正文'}},
   {name:'update_skill', desc:'修改技能的名称/描述/正文。', params:{name:'技能名', fields:'对象{name|description|content:值}'}},
-  {name:'delete_skill', desc:'删除技能。', params:{name:'技能名'}},
-  {name:'list_prompts', desc:'列出所有提示词及是否自定义。', params:{}},
-  {name:'get_prompt', desc:'读取某段提示词全文。', params:{key:'intent|system|qa|strategic|coach|generator|kickoff|wrap'}},
-  {name:'set_prompt', desc:'修改某段提示词，保存即生效。', params:{key:'提示词key', content:'新内容'}},
-  {name:'reset_prompt', desc:'恢复某段提示词为默认。', params:{key:'intent|qa|all'}},
+  {name:'delete_skill', desc:'删除技能（需用户确认）。', params:{name:'技能名'}},
+  {name:'list_prompts', desc:'列出提示词及是否自定义。', params:{}},
+  {name:'get_prompt', desc:'读取提示词全文。', params:{key:'system'}},
+  {name:'set_prompt', desc:'修改提示词，保存即生效。', params:{key:'system', content:'新内容'}},
+  {name:'reset_prompt', desc:'恢复默认提示词。', params:{key:'intent|qa|all'}},
   {name:'get_ai_config', desc:'查看当前大模型配置（密钥脱敏）。', params:{}},
   {name:'set_ai_config', desc:'修改大模型端点/模型名/上下文预算。', params:{base_url:'接口地址', model:'模型名', context_max:'字符数'}},
   {name:'test_ai', desc:'测试大模型连通性。', params:{}},
-  {name:'sync_status', desc:'查看同步队列待处理条数。', params:{}},
+  {name:'sync_status', desc:'查看同步队列待处理与失败条数。', params:{}},
 ];
 const TOOL_NAMES = AGENT_TOOLS.map(t=>t.name);
 const TOOL_TABLES = TABLES;
+const TOOL_STATUS_LABEL = {
+  list_records:'正在查询记录…', find_task:'正在查找任务…', search_history:'正在检索历史记录…',
+  add_records:'正在写入记录…', add_record:'正在写入记录…', mark_done:'正在标记完成…',
+  update_record:'正在更新记录…', batch_update_records:'正在批量更新记录…', delete_record:'正在准备删除确认…',
+  start_day:'正在汇总今日开工盘面…', review_day:'正在核对今日收工数据…',
+  list_keys:'正在查询 APP Key…', create_key:'正在生成 APP Key…', revoke_key:'正在准备吊销确认…',
+  list_skills:'正在查看技能列表…', get_skill:'正在读取技能…', create_skill_draft:'正在起草技能草稿…',
+  create_skill:'正在创建技能…', update_skill:'正在更新技能…', delete_skill:'正在准备删除技能确认…',
+  list_prompts:'正在查看提示词…', get_prompt:'正在读取提示词…', set_prompt:'正在保存提示词…',
+  get_ai_config:'正在查看模型配置…', set_ai_config:'正在更新模型配置…', test_ai:'正在测试模型连通性…',
+  sync_status:'正在查看同步队列…'
+};
+const TABLE_ENUM = ['task','time','inbox','review','week','milestone','log','subtask'];
+const OPENAI_AGENT_TOOLS = [
+  { type:'function', function:{ name:'list_records',
+    description:'查询任意业务表记录（默认按最新倒序返回）。支持按字段 filters（如 task 表可传 {"状态":"未完成"}、日期可传 "YYYY-MM-DD" 或 "今天"）、keyword 关键词搜索与排序。',
+    parameters:{ type:'object', properties:{
+      table:{ type:'string', enum:TABLE_ENUM, description:'业务表名' },
+      filters:{ type:'object', description:'过滤条件对象，如 {"状态":"未完成"} 或 {"计划日":"2026-12-21"}', additionalProperties:true },
+      keyword:{ type:'string', description:'全文模糊搜索关键词（支持空格分隔多词）' },
+      limit:{ type:'integer', description:'返回条数，默认 30，最大 200' },
+      sort:{ type:'string', description:'排序字段名（可选，默认按最新记录倒序）' },
+      order:{ type:'string', enum:['desc','asc'], description:'排序方向，默认 desc' }
+    }, required:['table'] } } },
+  { type:'function', function:{ name:'find_task',
+    description:'按名称、备注或负责人关键词模糊查找任务，优先返回未完成任务，含完整字段与 record_id。',
+    parameters:{ type:'object', properties:{ keyword:{ type:'string', description:'搜索关键词' } }, required:['keyword'] } } },
+  { type:'function', function:{ name:'search_history',
+    description:'按自然语言问句（自动解析日期和关键词）跨 5 张核心表（task/time/inbox/review/week）检索历史记录。',
+    parameters:{ type:'object', properties:{ question:{ type:'string', description:'查询问题或日期+关键词' } }, required:['question'] } } },
+  { type:'function', function:{ name:'add_records',
+    description:'写入一条或多条业务记录到指定表。task 用 任务名称/状态/优先级/计划日/到期日/备注/负责人/事项二/开始时间/计划时间；time 用 事项/日期/开始时间/结束时间/时长/分类；inbox 用 内容/类型(收集|问题|思考)/标签/来源。必须完整保留用户原话所有细节，不得缩写省略。',
+    parameters:{ type:'object', properties:{
+      table:{ type:'string', enum:TABLE_ENUM, description:'目标表名：已发生用 time，待办/计划用 task，想法/问题/思考用 inbox' },
+      items:{ type:'array', items:{ type:'object', additionalProperties:true }, description:'待写入记录数组，每条为中文字段名键值对象' }
+    }, required:['table','items'] } } },
+  { type:'function', function:{ name:'mark_done',
+    description:'将一条或多条任务标记为已完成。若已知 record_id（如来自上文或查询结果），优先直接传 record_ids 或 record_id；否则传 keyword 模糊匹配。',
+    parameters:{ type:'object', properties:{
+      record_id:{ type:'string', description:'单个任务 record_id' },
+      record_ids:{ type:'array', items:{ type:'string' }, description:'多个任务 record_id 数组' },
+      keyword:{ type:'string', description:'任务名称关键词（未知 record_id 时使用）' }
+    } } } },
+  { type:'function', function:{ name:'update_record',
+    description:'按 table 和 record_id 修改单条记录的字段（改日期/状态/优先级/负责人/备注/时长等）。日期支持 "今天"/"明天"/"YYYY-MM-DD"。',
+    parameters:{ type:'object', properties:{
+      table:{ type:'string', enum:TABLE_ENUM },
+      record_id:{ type:'string', description:'目标记录的 record_id' },
+      fields:{ type:'object', description:'要更新的字段键值对', additionalProperties:true }
+    }, required:['table','record_id','fields'] } } },
+  { type:'function', function:{ name:'batch_update_records',
+    description:'一次批量修改多条记录的字段（如批量改期、批量改优先级、批量改负责人），自动保存回滚快照支持一键撤销。',
+    parameters:{ type:'object', properties:{
+      table:{ type:'string', enum:TABLE_ENUM },
+      updates:{ type:'array', items:{ type:'object', properties:{
+        record_id:{ type:'string' },
+        fields:{ type:'object', additionalProperties:true }
+      }, required:['record_id','fields'] }, description:'批量更新清单（最多50条）' }
+    }, required:['table','updates'] } } },
+  { type:'function', function:{ name:'delete_record',
+    description:'删除单条业务记录。调用后会向用户展示确认卡片，待用户点击确认后才真正删除。',
+    parameters:{ type:'object', properties:{
+      table:{ type:'string', enum:TABLE_ENUM },
+      record_id:{ type:'string', description:'待删除记录的 record_id' }
+    }, required:['table','record_id'] } } },
+  { type:'function', function:{ name:'start_day',
+    description:'开工盘点：计算今日最关键 3 件事、延期/顺延/今日/近期任务与总表压力（附带 record_id）。',
+    parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'review_day',
+    description:'收工复盘：对账今日计划任务与实际时间记录投入、汇总今日总时长与时间去向。',
+    parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'list_skills', description:'列出所有 Agent 技能（名称/描述/状态）。', parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'get_skill', description:'读取某个技能的完整正文。', parameters:{ type:'object', properties:{ name:{ type:'string' } }, required:['name'] } } },
+  { type:'function', function:{ name:'create_skill_draft', description:'根据用户要求起草一个新技能草稿供用户预览确认（不直接落库）。', parameters:{ type:'object', properties:{ name:{ type:'string', description:'3-64位 kebab-case 英文名' }, description:{ type:'string' }, content_md:{ type:'string', description:'完整 Markdown 技能正文' } }, required:['name','description','content_md'] } } },
+  { type:'function', function:{ name:'update_skill', description:'修改已有技能的名称、描述或正文。', parameters:{ type:'object', properties:{ name:{ type:'string' }, fields:{ type:'object', additionalProperties:true } }, required:['name','fields'] } } },
+  { type:'function', function:{ name:'delete_skill', description:'删除某个技能（触发确认卡片）。', parameters:{ type:'object', properties:{ name:{ type:'string' } }, required:['name'] } } },
+  { type:'function', function:{ name:'list_prompts', description:'查看提示词列表。', parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'get_prompt', description:'读取系统提示词全文。', parameters:{ type:'object', properties:{ key:{ type:'string', enum:['system'] } }, required:['key'] } } },
+  { type:'function', function:{ name:'set_prompt', description:'修改系统提示词，保存即生效。', parameters:{ type:'object', properties:{ key:{ type:'string', enum:['system'] }, content:{ type:'string' } }, required:['key','content'] } } },
+  { type:'function', function:{ name:'list_keys', description:'列出 APP Key。', parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'create_key', description:'生成新的 APP Key。', parameters:{ type:'object', properties:{ scope:{ type:'string', enum:['read','write'] }, note:{ type:'string' } } } } },
+  { type:'function', function:{ name:'revoke_key', description:'吊销 APP Key（触发确认卡片）。', parameters:{ type:'object', properties:{ id:{ type:'string' } }, required:['id'] } } },
+  { type:'function', function:{ name:'get_ai_config', description:'查看当前大模型配置（密钥脱敏）。', parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'set_ai_config', description:'修改大模型配置。', parameters:{ type:'object', properties:{ base_url:{ type:'string' }, model:{ type:'string' }, context_max:{ type:'integer' } } } } },
+  { type:'function', function:{ name:'test_ai', description:'测试大模型连通性。', parameters:{ type:'object', properties:{} } } },
+  { type:'function', function:{ name:'sync_status', description:'查看同步队列待同步与失败条数。', parameters:{ type:'object', properties:{} } } },
+];
 
 function toolAudit(action, detail){
   audit('agent-tool',action,'agent_tool','',JSON.stringify(detail||{}).slice(0,800));
@@ -734,40 +885,104 @@ function toolByKeyword(text){
   return null;
 }
 
-async function executeTool(name, args){
+async function executeTool(name, args, ctx){
   const a=args||{};
+  const rawMessage = (ctx && ctx.rawMessage) || '';
   switch(name){
     case 'list_records': {
-      const t=String(a.table||'task');
+      const t=normalizeTableName(a.table||'task');
       if(!TOOL_TABLES.includes(t)) throw new Error('表名必须是: '+TOOL_TABLES.join(','));
-      const limit=Math.min(Math.max(parseInt(a.limit,10)||50,1),500);
-      const filters=(a.filters&&typeof a.filters==='object')?a.filters:null;
-      const r=listRecords(t,{page:1,size:limit,filters,sort:a.sort});
-      return {table:t,total:r.total,items:r.items.slice(0,limit)};
+      const limit=Math.min(Math.max(parseInt(a.limit,10)||30,1),200);
+      const c=cols(t);
+      const rawFilters=(a.filters&&typeof a.filters==='object')?a.filters:{};
+      const filters={};
+      const DATE_COLS=new Set(['日期','计划日','到期日','记录日期','截止日期']);
+      Object.entries(rawFilters).forEach(([k0,v])=>{
+        if(v===null||v===undefined||v==='') return;
+        let k=k0;
+        if(!c.includes(k)){
+          if(k==='日期' && c.includes('计划日')) k='计划日';
+          else if(k==='日期' && c.includes('记录日期')) k='记录日期';
+          else if(FIELD_ALIAS[k] && c.includes(FIELD_ALIAS[k])) k=FIELD_ALIAS[k];
+        }
+        if(!c.includes(k)) return;
+        if(k==='状态' && typeof v==='string' && /^(未完成|未完|open|todo|pending|待处理中|进行中或待办)$/i.test(v.trim())){
+          filters[k]={op:'ne_or_null',value:'已完成'};
+          return;
+        }
+        if(DATE_COLS.has(k) && typeof v==='string'){
+          const nd=normalizeRelDate(v);
+          if(/^\d{4}-\d{2}-\d{2}/.test(nd)){
+            filters[k]={op:'date_eq',value:nd.slice(0,10)};
+            return;
+          }
+        }
+        filters[k]=v;
+      });
+      let sortCol=a.sort ? String(a.sort).trim() : '';
+      if(sortCol && !c.includes(sortCol)){
+        if(sortCol==='日期' && c.includes('计划日')) sortCol='计划日';
+        else if(sortCol==='日期' && c.includes('记录日期')) sortCol='记录日期';
+        else if(sortCol==='日期' && c.includes('截止日期')) sortCol='截止日期';
+        else sortCol='';
+      }
+      const r=listRecords(t,{
+        page:1, size:limit, filters,
+        keyword:a.keyword ? String(a.keyword).trim() : '',
+        sort:sortCol||undefined, order:a.order||'desc',
+        defaultLatest: !sortCol
+      });
+      return {table:t,total:r.total,returned:r.items.length,items:r.items.slice(0,limit)};
     }
     case 'mark_done': {
-      const kw=String(a.keyword||'').trim();
-      if(!kw) throw new Error('缺少任务名称');
-      // 按名称模糊匹配（去掉标点，取最长片段）
-      const clean=kw.replace(/[，。！？、：:「」「」\s]/g,' ').split(/\s+/).filter(x=>x.length>=2);
-      const term=clean.sort((x,y)=>y.length-x.length)[0]||kw;
-      let rows=[];
-      try{ rows=db.prepare(`SELECT * FROM task WHERE 任务名称 LIKE ? LIMIT 50`).all('%'+term+'%'); }catch(e){}
-      if(!rows.length){
-        rows=db.prepare('SELECT * FROM task').all().filter(r=>String(r['任务名称']||'').includes(term)).slice(0,50);
+      const hasFinishCol = cols('task').includes('完成时间');
+      // 1) 优先按精确 record_ids / record_id 批量标完成
+      const idList = Array.isArray(a.record_ids) ? a.record_ids.filter(Boolean)
+        : (a.record_id ? [String(a.record_id)] : []);
+      if(idList.length){
+        const done=[], aids=[];
+        idList.forEach(rid=>{
+          const t=db.prepare('SELECT * FROM task WHERE record_id=?').get(String(rid));
+          if(!t){ done.push({record_id:rid,error:'记录不存在'}); return; }
+          if(t['状态']==='已完成'){ done.push({ok:true,already_done:true,record_id:t.record_id,任务名称:t['任务名称']}); return; }
+          const oldStatus = t['状态'] ?? null;
+          const oldFinish = hasFinishCol ? (t['完成时间'] ?? null) : undefined;
+          updateRecord('task',t.record_id,{'状态':'已完成'},'agent-tool');
+          const det={table:'task',record_id:t.record_id,任务名称:t['任务名称'],old_status:oldStatus};
+          if(hasFinishCol) det.old_finish_time = oldFinish;
+          const aid=toolAudit('mark_done',det);
+          aids.push(aid);
+          done.push({ok:true,record_id:t.record_id,任务名称:t['任务名称'],old_status:oldStatus,new_status:'已完成',audit_id:aid});
+        });
+        if(done.length===1 && !done[0].error){
+          return Object.assign({table:'task'}, done[0], {audit_ids:aids});
+        }
+        return {ok:done.some(x=>x.ok),table:'task',items:done,audit_ids:aids,audit_id:aids[0]};
       }
-      if(!rows.length) throw new Error('没找到名称含「'+term+'」的任务');
-      // 优先在未完成任务中匹配，避免历史同名已完成任务阻断
+      const kw=String(a.keyword||'').trim();
+      if(!kw) throw new Error('缺少任务名称或 record_id');
+      // 按名称模糊匹配（去掉标点，支持多词 AND）
+      const clean=kw.replace(/[，。！？、：:「」『』【】\[\]()（）\s]/g,' ').split(/\s+/).filter(x=>x.length>=1);
+      const terms=clean.filter(x=>x.length>=2);
+      const searchTerms=terms.length ? terms : (clean.length ? clean : [kw]);
+      let rows=db.prepare('SELECT * FROM task ORDER BY rowid DESC').all().filter(r=>{
+        const hay=(String(r['任务名称']||'')+' '+String(r['事项二']||'')).toLowerCase();
+        return searchTerms.every(t=>hay.includes(t.toLowerCase()));
+      }).slice(0,50);
+      if(!rows.length && searchTerms.length>1){
+        const longest=searchTerms.slice().sort((x,y)=>y.length-x.length)[0];
+        rows=db.prepare('SELECT * FROM task ORDER BY rowid DESC').all().filter(r=>String(r['任务名称']||'').toLowerCase().includes(longest.toLowerCase())).slice(0,50);
+      }
+      if(!rows.length) throw new Error('没找到名称含「'+kw+'」的任务');
       const openRows=rows.filter(r=>(r['状态']||'')!=='已完成');
       const targetRows=openRows.length ? openRows : rows;
       if(targetRows.length>1){
         return {need_choose:true,pending_action:'mark_done',
-          candidates:targetRows.map(r=>({record_id:r.record_id,任务名称:r['任务名称'],状态:r['状态']})),
+          candidates:targetRows.slice(0,15).map(r=>({record_id:r.record_id,任务名称:r['任务名称'],状态:r['状态'],计划日:d10(r['计划日']),到期日:d10(r['到期日'])})),
           note:'找到多条未完成任务，请用户指定是哪一条'};
       }
       const t=targetRows[0];
       if(t['状态']==='已完成') return {ok:true,already_done:true,table:'task',record_id:t.record_id,任务名称:t['任务名称']};
-      const hasFinishCol = cols('task').includes('完成时间');
       const oldStatus = t['状态'] ?? null;
       const oldFinish = hasFinishCol ? (t['完成时间'] ?? null) : undefined;
       updateRecord('task',t.record_id,{'状态':'已完成'},'agent-tool');
@@ -779,45 +994,102 @@ async function executeTool(name, args){
     case 'find_task': {
       const kw=String(a.keyword||'').trim();
       if(!kw) throw new Error('缺少关键词');
-      const rows=db.prepare('SELECT record_id,任务名称,状态,优先级,计划日,到期日 FROM task').all()
-        .filter(r=>String(r['任务名称']||'').includes(kw)).slice(0,20);
-      return {table:'task',count:rows.length,items:rows};
+      const clean=kw.replace(/[，。！？、：:「」『』【】\[\]()（）\s]/g,' ').split(/\s+/).filter(Boolean);
+      const terms=clean.length ? clean : [kw];
+      const all=db.prepare('SELECT record_id,任务名称,事项二,状态,优先级,计划日,到期日,负责人,备注 FROM task ORDER BY rowid DESC').all();
+      let matched=all.filter(r=>{
+        const hay=(String(r['任务名称']||'')+' '+String(r['事项二']||'')+' '+String(r['备注']||'')+' '+String(r['负责人']||'')).toLowerCase();
+        return terms.every(t=>hay.includes(t.toLowerCase()));
+      });
+      if(!matched.length && terms.length>1){
+        const longest=terms.slice().sort((x,y)=>y.length-x.length)[0].toLowerCase();
+        matched=all.filter(r=>(String(r['任务名称']||'')+' '+String(r['事项二']||'')+' '+String(r['备注']||'')).toLowerCase().includes(longest));
+      }
+      // 未完成优先排前
+      matched.sort((x,y)=>((x['状态']==='已完成')?1:0) - ((y['状态']==='已完成')?1:0));
+      return {table:'task',count:matched.length,items:matched.slice(0,25)};
+    }
+    case 'add_records': {
+      const t=normalizeTableName(a.table||'task');
+      if(!TOOL_TABLES.includes(t)) throw new Error('表名不合法: '+t);
+      const items=Array.isArray(a.items) ? a.items : (a.fields ? [a.fields] : []);
+      if(!items.length) throw new Error('缺少 items');
+      const r=agentRecord({target:t, items}, rawMessage);
+      const aids=r.created.map(x=>x._audit_id).filter(Boolean);
+      return {ok:r.created.length>0,table:t,created:r.created,errors:r.errors,audit_ids:aids,audit_id:aids[0]};
     }
     case 'add_record': {
-      const t=String(a.table||'');
+      const t=normalizeTableName(a.table||'');
       if(!TOOL_TABLES.includes(t)) throw new Error('表名不合法');
       if(!a.fields||typeof a.fields!=='object'||!Object.keys(a.fields).length) throw new Error('缺少 fields');
-      const r=addRecord(t,a.fields,'agent-tool');
-      const aid=toolAudit('add_record',{table:t,fields:a.fields,created:[{table:t,record_id:r.record_id}]});
-      const label=a.fields['任务名称']||a.fields['事项']||a.fields['内容']||a.fields['子项名称']||a.fields['阶段名称']||'';
-      return {ok:true,table:t,record_id:r.record_id,名称:label,audit_id:aid};
+      const r=agentRecord({target:t, items:[a.fields]}, rawMessage);
+      if(!r.created.length) throw new Error((r.errors&&r.errors[0])||'写入失败');
+      const item=r.created[0];
+      const label=item['任务名称']||item['事项']||item['内容']||item['子项名称']||item['阶段名称']||'';
+      return {ok:true,table:t,record_id:item.record_id,名称:label,saved:item,audit_id:item._audit_id,audit_ids:item._audit_id?[item._audit_id]:[]};
     }
     case 'update_record': {
-      const t=String(a.table||'');
+      const t=normalizeTableName(a.table||'');
       if(!TOOL_TABLES.includes(t)) throw new Error('表名不合法');
       if(!a.record_id) throw new Error('缺少 record_id');
       if(!a.fields||typeof a.fields!=='object') throw new Error('缺少 fields');
       const existing=db.prepare(`SELECT * FROM ${q(t)} WHERE record_id=?`).get(a.record_id);
       if(!existing) throw new Error('记录不存在');
       const c=cols(t);
-      const beforeFields={};
-      Object.keys(a.fields).forEach(k=>{
-        if(c.includes(k) && !META_COLS.has(k)) beforeFields[k] = existing[k] ?? null;
+      const fields={};
+      Object.entries(a.fields).forEach(([k0,v])=>{
+        let k=c.includes(k0)?k0:(FIELD_ALIAS[k0]&&c.includes(FIELD_ALIAS[k0])?FIELD_ALIAS[k0]:k0);
+        if(!c.includes(k) || META_COLS.has(k)) return;
+        fields[k]=(['日期','计划日','到期日','记录日期','截止日期'].includes(k) && v) ? normalizeRelDate(v) : v;
       });
-      if(t==='task' && a.fields['状态']==='已完成' && c.includes('完成时间') && !('完成时间' in beforeFields)){
+      const beforeFields={};
+      Object.keys(fields).forEach(k=>{ beforeFields[k] = existing[k] ?? null; });
+      if(t==='task' && fields['状态']==='已完成' && c.includes('完成时间') && !('完成时间' in beforeFields)){
         beforeFields['完成时间'] = existing['完成时间'] ?? null;
       }
-      if(t==='time' && (a.fields['开始时间']!==undefined || a.fields['结束时间']!==undefined) && c.includes('时长') && !('时长' in beforeFields)){
+      if(t==='time' && (fields['开始时间']!==undefined || fields['结束时间']!==undefined) && c.includes('时长') && !('时长' in beforeFields)){
         beforeFields['时长'] = existing['时长'] ?? null;
       }
-      const r=updateRecord(t,a.record_id,a.fields,'agent-tool');
+      const r=updateRecord(t,a.record_id,fields,'agent-tool');
       if(!r) throw new Error('记录不存在');
-      const aid=toolAudit('update_record',{table:t,record_id:a.record_id,fields:a.fields,before_fields:beforeFields});
-      const label=a.fields['任务名称']||existing['任务名称']||a.fields['事项']||existing['事项']||a.fields['内容']||existing['内容']||'';
-      return {ok:true,table:t,record_id:a.record_id,名称:label,updated:r.updated,audit_id:aid};
+      const aid=toolAudit('update_record',{table:t,record_id:a.record_id,fields,before_fields:beforeFields});
+      const label=fields['任务名称']||existing['任务名称']||fields['事项']||existing['事项']||fields['内容']||existing['内容']||'';
+      return {ok:true,table:t,record_id:a.record_id,名称:label,fields,updated:r.updated,audit_id:aid};
+    }
+    case 'batch_update_records': {
+      const t=normalizeTableName(a.table||'task');
+      if(!TOOL_TABLES.includes(t)) throw new Error('表名不合法');
+      const updates=Array.isArray(a.updates)?a.updates.slice(0,50):[];
+      if(!updates.length) throw new Error('缺少 updates 数组');
+      const c=cols(t);
+      const before=[], updated=[];
+      updates.forEach(u=>{
+        if(!u||!u.record_id||!u.fields||typeof u.fields!=='object'){ updated.push({error:'项格式非法'}); return; }
+        const existing=db.prepare(`SELECT * FROM ${q(t)} WHERE record_id=?`).get(String(u.record_id));
+        if(!existing){ updated.push({record_id:u.record_id,error:'记录不存在'}); return; }
+        const fields={};
+        Object.entries(u.fields).forEach(([k0,v])=>{
+          let k=c.includes(k0)?k0:(FIELD_ALIAS[k0]&&c.includes(FIELD_ALIAS[k0])?FIELD_ALIAS[k0]:k0);
+          if(!c.includes(k) || META_COLS.has(k)) return;
+          fields[k]=(['日期','计划日','到期日','记录日期','截止日期'].includes(k) && v) ? normalizeRelDate(v) : v;
+        });
+        if(!Object.keys(fields).length){ updated.push({record_id:u.record_id,error:'无有效字段'}); return; }
+        const bf={};
+        Object.keys(fields).forEach(k=>{ bf[k] = existing[k] ?? null; });
+        if(t==='task' && fields['状态']==='已完成' && c.includes('完成时间') && !('完成时间' in bf)){
+          bf['完成时间'] = existing['完成时间'] ?? null;
+        }
+        before.push({table:t,record_id:existing.record_id,fields:bf});
+        updateRecord(t,existing.record_id,fields,'agent-tool');
+        const nm=fields['任务名称']||existing['任务名称']||fields['事项']||existing['事项']||fields['内容']||existing['内容']||'';
+        updated.push({ok:true,table:t,record_id:existing.record_id,名称:nm,fields});
+      });
+      if(!before.length) throw new Error('没有记录被更新');
+      const aid=toolAudit('batch_update_records',{table:t,before,updated});
+      return {ok:true,table:t,count:before.length,items:updated,audit_id:aid,audit_ids:[aid]};
     }
     case 'delete_record': {
-      const t=String(a.table||'');
+      const t=normalizeTableName(a.table||'');
       if(!TOOL_TABLES.includes(t)) throw new Error('表名不合法');
       if(!a.record_id) throw new Error('缺少 record_id');
       const before=db.prepare(`SELECT * FROM ${q(t)} WHERE record_id=?`).get(a.record_id);
@@ -833,11 +1105,24 @@ async function executeTool(name, args){
       const aid=toolAudit('delete_record',{table:t,record_id:a.record_id,before,restorable:true});
       return {ok:true,table:t,record_id:a.record_id,deleted:1,audit_id:aid,note:'可用撤销恢复'};
     }
-    case 'start_day': { const t=computeTop3(); return {关键3件:t.关键3件,未完成:t.未完成总数,逾期:t.逾期数,顺延未完:t.顺延未完数}; }
+    case 'start_day': {
+      const k=computeKickoff();
+      return {
+        日期:k.日期,星期:k.星期,总表:k.总表,最关键3件:k.最关键3件,
+        延期事项:k.延期事项.slice(0,20),顺延事项:k.顺延事项.slice(0,20),
+        今日事项:k.今日事项.slice(0,20),近期事项:k.近期事项.slice(0,15),
+        无日期待办:k.无日期待办.slice(0,10),依据:k.依据
+      };
+    }
     case 'review_day': { return computeReview(); }
     case 'search_history': {
       const r=historySearch(String(a.question||''));
-      return r?{条件:r.params,命中:r.found,数据:r.text.slice(0,6000)}:{未命中:true};
+      return r?{条件:r.params,命中:r.found,数据:r.text.slice(0,6000),items:r.items||[]}:{未命中:true,items:[]};
+    }
+    case 'create_skill_draft': {
+      const draft=agentCreateSkill({name:a.name,description:a.description,content_md:a.content_md||a.content});
+      if(draft.need_confirm) return draft;
+      throw new Error(draft.reply||'技能草稿校验失败');
     }
     case 'list_keys':
       return db.prepare('SELECT id,scope,revoked,note,created_at FROM api_key ORDER BY created_at DESC').all();
@@ -964,8 +1249,10 @@ async function executeTool(name, args){
       return {ok:true,status:r.status,reply:(d.choices?.[0]?.message?.content||'').slice(0,50)};
     }
     case 'sync_status': {
-      const rows=db.prepare("SELECT table_name,op,count(*) n FROM sync_queue WHERE status='pending' GROUP BY table_name,op").all();
-      return {pending:rows.reduce((s,r)=>s+r.n,0),by_table:rows};
+      const rows=db.prepare("SELECT table_name,op,status,count(*) n FROM sync_queue WHERE status IN ('pending','failed') GROUP BY table_name,op,status").all();
+      const pending=rows.filter(r=>r.status==='pending').reduce((s,r)=>s+r.n,0);
+      const failed=rows.filter(r=>r.status==='failed').reduce((s,r)=>s+r.n,0);
+      return {pending,failed,by_table:rows};
     }
     default: throw new Error('未知工具: '+name);
   }
@@ -1018,7 +1305,7 @@ function parseHistoryQuery(question){
 }
 function historySearch(question){
   const ps=parseHistoryQuery(question);
-  const parts=[]; const found={};
+  const parts=[]; const found={}; const items=[];
   const dateCol={task:'计划日',time:'日期',inbox:'记录日期',review:'日期',week:'周次'};
   ps.tables.forEach(t=>{
     const cs=cols(t).filter(x=>!META_COLS.has(x));
@@ -1036,13 +1323,20 @@ function historySearch(question){
     try{ rows=db.prepare(sql).all(...args); }catch(e){ return; }
     if(!rows.length) return;
     found[t]=rows.length;
+    rows.slice(0,20).forEach(r=>{
+      items.push({
+        table:t, record_id:r.record_id,
+        名称:r['任务名称']||r['事项']||r['内容']||r['今日完成']||r['本周目标']||'',
+        状态:r['状态']||'', 日期:d10(r[dc]||'')
+      });
+    });
     // 只给可读业务字段，排除 record_id 等内部字段，避免 LLM 原样复述 JSON
     const show=cs.filter(k=>/任务名称|事项二|内容|事项|状态|优先级|日期|计划日|到期日|时长|开始时间|结束时间|类型|标签|今日完成|明日计划|本周目标|周总结/.test(k));
     const lines=rows.map(r=>show.map(k=>`${k}=${r[k]??''}`).join(' / '));
     parts.push(`【${LABELS[t]} 命中${rows.length}条】\n${lines.join('\n')}`);
   });
   // 只向 LLM 提供原始数据，不写"不得编造/可放宽条件"这类指令式文案——避免被当成回复原样说出
-  return {text:parts.join('\n\n').slice(0,30000), found, params:ps};
+  return {text:parts.join('\n\n').slice(0,30000), found, params:ps, items};
 }
 function buildContext(question){
   const r=historySearch(question);
@@ -1124,7 +1418,9 @@ const DEFAULT_QA = '你是「潮汐」工作台助手。只使用提供的记录
 function nowContext(){
   const p = tzParts(new Date());
   const ymd = `${p.year}-${p.month}-${p.day}`;
-  return '【当前对话时间】'+ymd+' '+p.hour+':'+p.minute+' '+weekdayStr(ymd)+'。用户给出的时间点若早于此刻，视为已完成/已发生的时段；'+
+  const yest = addDaysStr(ymd, -1);
+  const tom = addDaysStr(ymd, 1);
+  return '【当前对话时间】'+ymd+' '+p.hour+':'+p.minute+' '+weekdayStr(ymd)+'（昨天='+yest+'，明天='+tom+'）。用户给出的时间点若早于此刻，视为已完成/已发生的时段；'+
     '若晚于此刻，视为计划。不要臆造日期，年份用当前年份。';
 }
 
@@ -1202,7 +1498,7 @@ function computeReview(){
     });
     const mins=hits.reduce((a,b)=>a+b.分钟,0);
     const st=(t['状态']||'').trim()||'待办';
-    return {任务:(t['任务名称']||'')+(t['事项二']?' › '+t['事项二']:''),
+    return {record_id:t.record_id,任务:(t['任务名称']||'')+(t['事项二']?' › '+t['事项二']:''),
       优先级:normPriority(t['优先级'])||'未设',状态:st,已完成:st==='已完成',
       有计划时间:!!t['计划时间'],投入分钟:Math.round(mins),有记录:hits.length>0};
   });
@@ -1254,7 +1550,7 @@ function kickoffLine(t, today){
     od='顺延'+delta+'天'; odType='顺延未完';
   }
   const pri=normPriority(t['优先级'])||'';
-  return {任务:flatName(t),优先级:pri||'未设',状态:(t['状态']||'').trim()||'未填',
+  return {record_id:t.record_id,任务:flatName(t),优先级:pri||'未设',状态:(t['状态']||'').trim()||'未填',
     计划日:plan,到期日:due,
     计划时间:String(t['计划时间']||'').slice(0,5),时段:(t['时段']||'').trim(),
     事项类型:(t['事项类型']||'').trim(),负责人:(t['负责人']||'').trim()||'未填',
@@ -1782,26 +2078,80 @@ function loadSkillRefs(name, limit){
       .map(r=>'【参考:'+r.ref_key+'】'+(DIGEST[r.ref_key]||String(r.content).slice(0,600))).join('\n');
   }catch(e){ return ''; }
 }
+function loadAllActiveSkills(){
+  try{
+    return db.prepare("SELECT name,description,content FROM skills WHERE status='active' ORDER BY name").all();
+  }catch(e){ return []; }
+}
+function formatRecentContext(recent){
+  if(!Array.isArray(recent) || !recent.length) return '';
+  const lines = recent.slice(0, 30).map((r, idx) => {
+    const tb = r.table || 'task';
+    const rid = r.record_id || '';
+    const nm = r['名称'] || r['任务名称'] || r['事项'] || r['内容'] || '';
+    const extra = [];
+    if (r['状态']) extra.push(r['状态']);
+    if (r['优先级']) extra.push(r['优先级']);
+    if (r['日期']) extra.push(r['日期']);
+    return `${idx+1}. ${tb}:${rid}${nm ? '「'+nm+'」' : ''}${extra.length ? '('+extra.join(',')+')' : ''}`;
+  });
+  return '\n\n[上文涉及记录（供后续工具调用精确引用 table 与 record_id，回复给用户时不要直接暴露 record_id）: ' + lines.join(' ; ') + ']';
+}
 function buildAgentSystem(intent, slots){
   const pr=getPrompts();
   const parts=[];
-  // 主系统词（套件必装）
   if(pr.system) parts.push(pr.system);
-  // 按意图加载技能正文（真正让技能参与运行）
+  const loaded=new Set();
   let skillName=INTENT_SKILL[intent]||'';
   if(intent==='record' && slots && slots.target==='task') skillName='task-planning';
   const skill=loadSkill(skillName);
-  if(skill) parts.push('【本次调用的技能：'+skillName+'】\n'+skill);
+  if(skill){ parts.push('【本次调用的技能：'+skillName+'】\n'+skill); loaded.add(skillName); }
   const refs=loadSkillRefs(skillName);
   if(refs) parts.push(refs);
+  // 加载数据库中所有其他 active 自定义技能（如用户对话新建的规则技能），确保真正参与运行
+  loadAllActiveSkills().forEach(s=>{
+    if(s.name==='intent-router' || loaded.has(s.name) || !s.content) return;
+    parts.push('【活跃技能：'+s.name+'】\n'+s.content);
+    loaded.add(s.name);
+  });
+  return parts.join('\n\n---\n\n');
+}
+function buildUnifiedAgentSystem(){
+  const pr=getPrompts();
+  const parts=[];
+  parts.push(pr.system || '你是潮汐工作台的 AI 助手，负责帮用户管理任务、时间记录、收集箱、复盘、周计划与阶段目标。');
+  // 加载全部 status='active' 的技能（含 intent-router 与用户自定义技能）
+  const activeSkills = loadAllActiveSkills();
+  let hasIntentSkill = false;
+  activeSkills.forEach(s=>{
+    if(!s.content) return;
+    if(s.name === 'intent-router') hasIntentSkill = true;
+    const note = s.name === 'intent-router'
+      ? '（请严格遵循其中的时间基准优先、归口、拆条与字段业务规则；本运行时已提供内置 tools，动作一律通过调用 tools 完成，最终直接用自然语言回复用户，不要输出分类 JSON）'
+      : '';
+    parts.push('【活跃技能：'+s.name+'】'+note+'\n'+s.content);
+  });
+  if (!hasIntentSkill) {
+    parts.push('【默认业务规则】\n' + DEFAULT_INTENT);
+  }
+  parts.push(nowContext());
+  parts.push([
+    '【运行时核心约定】',
+    '1. 所有查、写、改、删操作必须调用内置 tools 执行；未调用写工具前绝不宣称已写入或已修改。',
+    '2. 多轮承接：历史消息中若附带 [上文涉及记录: ...] 里的 table 与 record_id，请直接引用这些 record_id 调用 update_record / batch_update_records / mark_done / delete_record，避免让用户重复说明。',
+    '3. 原文保真：调用 add_records 写入时，必须完整保留用户原话的所有关键细节、并列项和限定条件，禁止缩写或省略；一句话涉及不同表（如同时含已发生的时间记录和未来的计划任务）可分别调用多次 add_records。',
+    '4. 批量修改多条记录时优先一次调用 batch_update_records；批量标完成时可传 mark_done({record_ids:[...]})。',
+    '5. 删除单条记录直接调用 delete_record（系统会自动弹出确认卡片，确认后才执行）；禁止批量清空整张表或越权外泄密钥。',
+    '6. 回复直接面向用户，简洁清晰、结论先行，不要暴露内部 record_id 或原始工具 JSON。'
+  ].join('\n'));
   return parts.join('\n\n---\n\n');
 }
 // 让 LLM 按技能模板重述确定性数据；失败返回 null 由调用方兜底
-// 对话历史 → OpenAI 多轮 messages（按 context_max 预算保留完整轮次，不截断正常消息）
-function historyToMessages(history, limit){
+// 对话历史 → OpenAI 多轮 messages（按 context_max 预算保留完整轮次，并附带 recent 锚点消除多轮断层）
+function historyToMessages(history, limit, includeRecent){
   const budget = historyCharBudget();
   const perMsgMax = Math.max(8000, Math.floor(budget * 0.5));
-  const hist = (Array.isArray(history)?history:[]).slice(-(limit||12));
+  const hist = (Array.isArray(history)?history:[]).slice(-(limit||20));
   const out = [];
   let used = 0;
   for (let i = hist.length - 1; i >= 0; i--) {
@@ -1809,12 +2159,319 @@ function historyToMessages(history, limit){
     if(!x||!x.text) continue;
     const role=(x.role==='me')?'user':(x.role==='ai')?'assistant':null;
     if(!role) continue;
-    const content = String(x.text).slice(0, perMsgMax);
+    let content = String(x.text).slice(0, perMsgMax);
+    if (includeRecent && role === 'assistant') {
+      if (Array.isArray(x.recent) && x.recent.length) content += formatRecentContext(x.recent);
+      if (x.pending_action) content += `\n[上文待确认动作: ${x.pending_action}]`;
+    }
     if (out.length && used + content.length > budget) break;
     out.unshift({role, content});
     used += content.length;
   }
   return out;
+}
+function collectRecentFromToolResult(toolName, args, res, bucket){
+  if (!res || typeof res !== 'object') return;
+  const seen = new Set(bucket.map(x => `${x.table}:${x.record_id}`));
+  const push = (table, rid, name, status, date) => {
+    if (!rid) return;
+    const tb = normalizeTableName(table || 'task') || 'task';
+    const key = `${tb}:${rid}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const entry = { record_id: String(rid), table: tb, 名称: String(name || '') };
+    if (status) entry['状态'] = String(status);
+    if (date) entry['日期'] = String(date).slice(0, 10);
+    bucket.push(entry);
+  };
+  const defTable = res.table || (args && args.table) || 'task';
+  if (res.record_id) {
+    push(defTable, res.record_id, res['名称'] || res['任务名称'] || res['事项'] || res['内容'], res.new_status || res['状态'], d10(res['计划日'] || res['日期'] || ''));
+  }
+  if (Array.isArray(res.created)) {
+    res.created.forEach(x => push(x.table || defTable, x.record_id, x['任务名称'] || x['事项'] || x['内容'] || x['子项名称'] || x['阶段名称'], x['状态'], d10(x['计划日'] || x['日期'] || x['记录日期'] || '')));
+  }
+  if (Array.isArray(res.items)) {
+    res.items.forEach(x => {
+      if (!x || !x.record_id) return;
+      push(x.table || defTable, x.record_id, x['名称'] || x['任务名称'] || x['事项'] || x['内容'] || x['子项名称'] || x['阶段名称'], x['状态'], d10(x['计划日'] || x['日期'] || x['记录日期'] || ''));
+    });
+  }
+  if (Array.isArray(res.candidates)) {
+    res.candidates.forEach(x => push('task', x.record_id, x['任务名称'] || x['名称'], x['状态'], d10(x['计划日'] || x['到期日'] || '')));
+  }
+  // start_day / review_day 产出的任务列表也写入 recent，便于下一轮直接指代修改
+  ['最关键3件','今日事项','延期事项','顺延事项','近期事项'].forEach(k => {
+    if (Array.isArray(res[k])) {
+      res[k].forEach(x => push('task', x.record_id, x['任务'], x['状态'], x['计划日'] || x['到期日'] || ''));
+    }
+  });
+  if (Array.isArray(res['对账'])) {
+    res['对账'].forEach(x => push('task', x.record_id, x['任务'], x['状态'], dateToday()));
+  }
+}
+async function callAIWithTools(messages, tools, onDelta){
+  const cfg = getAIConfig();
+  const url = cfg.base_url.replace(/\/+$/, '') + '/chat/completions';
+  const wantStream = typeof onDelta === 'function';
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.api_key },
+    body: JSON.stringify({
+      model: cfg.model,
+      messages,
+      tools,
+      tool_choice: 'auto',
+      stream: wantStream
+    }),
+    signal: AbortSignal.timeout(45000)
+  });
+  if (!r.ok) {
+    let errText = '';
+    try { errText = (await r.text()).slice(0, 300); } catch(_) {}
+    const err = new Error('AI HTTP ' + r.status + (errText ? ': ' + errText : ''));
+    err.status = r.status;
+    err.body = errText;
+    throw err;
+  }
+  const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+  if (!wantStream || !ctype.includes('text/event-stream') || !r.body) {
+    const d = await r.json();
+    const msg = (d.choices && d.choices[0] && d.choices[0].message) || {};
+    const out = {
+      role: 'assistant',
+      content: typeof msg.content === 'string' ? msg.content : '',
+      reasoning_content: typeof msg.reasoning_content === 'string' ? msg.reasoning_content : undefined,
+      tool_calls: Array.isArray(msg.tool_calls) && msg.tool_calls.length ? msg.tool_calls : undefined
+    };
+    if (wantStream && out.content && !out.tool_calls) onDelta(out.content);
+    return out;
+  }
+  // SSE 流式解析：支持 reasoning_content / content / tool_calls 增量拼接
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let content = '';
+  let reasoning = '';
+  let hasReasoning = false;
+  const tcMap = new Map();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let chunk;
+      try { chunk = JSON.parse(payload); } catch(_) { continue; }
+      const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+      if (!delta) continue;
+      if (typeof delta.reasoning_content === 'string') {
+        hasReasoning = true;
+        reasoning += delta.reasoning_content;
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        delta.tool_calls.forEach(tc => {
+          const idx = tc.index != null ? tc.index : 0;
+          if (!tcMap.has(idx)) {
+            tcMap.set(idx, { id: tc.id || ('call_' + idx), type: 'function', function: { name: '', arguments: '' } });
+          }
+          const slot = tcMap.get(idx);
+          if (tc.id) slot.id = tc.id;
+          if (tc.function) {
+            if (tc.function.name) slot.function.name += tc.function.name;
+            if (tc.function.arguments) slot.function.arguments += tc.function.arguments;
+          }
+        });
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        content += delta.content;
+        // 仅在非工具调用时实时推正文；避免误把旧分类 JSON 流式推送出去
+        if (tcMap.size === 0 && !content.trimStart().startsWith('{"intent"')) {
+          onDelta(delta.content);
+        }
+      }
+    }
+  }
+  const tool_calls = tcMap.size
+    ? [...tcMap.entries()].sort((a,b) => a[0] - b[0]).map(e => e[1])
+    : undefined;
+  const out = { role: 'assistant', content, tool_calls };
+  if (hasReasoning) out.reasoning_content = reasoning;
+  return out;
+}
+function tryParseLegacyIntentJson(text){
+  const s = String(text || '').replace(/^```json\s*|\s*```$/g, '').trim();
+  if (!s.startsWith('{') || !s.endsWith('}')) return null;
+  try {
+    const obj = JSON.parse(s);
+    if (obj && typeof obj.intent === 'string' && ['record','start','wrap','qa','create_skill','tool','chitchat'].includes(obj.intent)) {
+      return obj;
+    }
+  } catch(_) {}
+  return null;
+}
+// 统一多轮 Native Tool-Use Agent 循环：单链路、全历史+recent、全活跃技能、1-2跳极速完成
+async function runUnifiedAgentLoop(message, history, onEvent){
+  const cfg = getAIConfig();
+  if (!cfg.base_url || !cfg.api_key) return { fallbackLegacy: true };
+  const emit = (type, payload) => { if (typeof onEvent === 'function') { try { onEvent(type, payload); } catch(_) {} } };
+  const msgs = [{ role: 'system', content: buildUnifiedAgentSystem() }]
+    .concat(historyToMessages(history, 24, true))
+    .concat([{ role: 'user', content: message }]);
+
+  const chain = [];
+  const auditIds = [];
+  const createdAll = [];
+  const recentBucket = [];
+  let top3 = null;
+  let kickoffSummary = null;
+  let wrapSummary = null;
+  let pendingAction = null;
+  let lastToolName = '';
+  let finalReply = '';
+  let streamedAnyDelta = false;
+
+  for (let round = 0; round < 6; round++) {
+    let assistantMsg;
+    try {
+      assistantMsg = await callAIWithTools(msgs, OPENAI_AGENT_TOOLS, onEvent ? (delta => {
+        streamedAnyDelta = true;
+        emit('delta', { text: delta });
+      }) : null);
+    } catch (e) {
+      // 上游不支持 tools 参数时无缝回退 legacy；5xx 异常直接优雅降级，不再重复阻塞等待
+      if (round === 0 && (e.status === 400 || e.status === 404 || e.status === 422)) {
+        return { fallbackLegacy: true };
+      }
+      if (round === 0 && e.status >= 500) {
+        const msg5xx = 'AI 服务暂时不可用，请稍后再试。';
+        return { code: 200, body: { ok: true, intent: 'qa', confidence: 0.5, reply: msg5xx, data: { answer: msg5xx, degraded: true }, audit_ids: [], undoable: false } };
+      }
+      if (round === 0) {
+        return { fallbackLegacy: true, degradedError: e };
+      }
+      break;
+    }
+
+    const calls = assistantMsg.tool_calls;
+    if (!calls || !calls.length) {
+      // 兼容不支持 native tools 但返回旧式 JSON 分类对象的端点/测试 Mock
+      if (round === 0 && !streamedAnyDelta) {
+        const legacyObj = tryParseLegacyIntentJson(assistantMsg.content);
+        if (legacyObj) return { fallbackLegacy: true, legacyIntent: legacyObj };
+      }
+      finalReply = (assistantMsg.content || '').trim();
+      break;
+    }
+
+    // 保留完整 assistant 消息（含 DeepSeek 思考模型的 reasoning_content）进入下一轮
+    const pushMsg = { role: 'assistant', content: assistantMsg.content || '', tool_calls: calls };
+    if (assistantMsg.reasoning_content !== undefined) pushMsg.reasoning_content = assistantMsg.reasoning_content;
+    msgs.push(pushMsg);
+
+    for (const tc of calls) {
+      const fnName = tc.function && tc.function.name;
+      let fnArgs = {};
+      try { fnArgs = tc.function && tc.function.arguments ? JSON.parse(tc.function.arguments) : {}; } catch(_) { fnArgs = {}; }
+      lastToolName = fnName;
+      emit('status', { tool: fnName, text: TOOL_STATUS_LABEL[fnName] || ('正在执行 ' + fnName + '…') });
+
+      let toolRes;
+      try {
+        if (!TOOL_NAMES.includes(fnName)) throw new Error('未知工具: ' + fnName);
+        toolRes = await executeTool(fnName, fnArgs, { rawMessage: message, history });
+      } catch (err) {
+        toolRes = { ok: false, error: String(err.message || err).slice(0, 240) };
+      }
+
+      chain.push({ tool: fnName, args: fnArgs, result: toolRes });
+      if (toolRes && Array.isArray(toolRes.audit_ids)) {
+        toolRes.audit_ids.forEach(id => { if (id && !auditIds.includes(id)) auditIds.push(id); });
+      } else if (toolRes && toolRes.audit_id && !auditIds.includes(toolRes.audit_id)) {
+        auditIds.push(toolRes.audit_id);
+      }
+      if (toolRes && Array.isArray(toolRes.created)) createdAll.push(...toolRes.created);
+      if (toolRes && toolRes.pending_action) pendingAction = toolRes.pending_action;
+      if (fnName === 'start_day' && toolRes && toolRes['最关键3件']) {
+        top3 = toolRes['最关键3件'];
+        kickoffSummary = toolRes['总表'];
+      }
+      if (fnName === 'review_day' && toolRes && toolRes['一句话']) {
+        wrapSummary = toolRes;
+      }
+      collectRecentFromToolResult(fnName, fnArgs, toolRes, recentBucket);
+
+      // 技能草稿或高危删除确认：立刻中断返回确认卡片，保留前面已执行步骤的 auditIds
+      if (toolRes && toolRes.need_confirm) {
+        if (toolRes.intent === 'create_skill' && toolRes.preview) {
+          return {
+            code: 200,
+            body: Object.assign({}, toolRes, {
+              audit_ids: auditIds, undoable: auditIds.length > 0
+            })
+          };
+        }
+        const nm = (toolRes.preview && (toolRes.preview['名称'] || toolRes.preview.name || toolRes.preview.id)) || '';
+        return {
+          code: 200,
+          body: {
+            ok: false, need_confirm: true, intent: 'tool', confidence: 1,
+            reply: (toolRes.note || '高危操作需要确认') + (nm ? ('：' + nm) : ''),
+            preview: toolRes.preview,
+            data: {
+              tool: fnName, result: toolRes, chain, confirm_call: toolRes.tool_call,
+              recent: recentBucket.slice(-30)
+            },
+            audit_ids: auditIds, undoable: auditIds.length > 0
+          }
+        };
+      }
+
+      msgs.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: JSON.stringify(toolRes).slice(0, 16000)
+      });
+    }
+  }
+
+  if (!finalReply) {
+    if (createdAll.length) finalReply = '已记下 ' + createdAll.length + ' 条记录。';
+    else if (auditIds.length) finalReply = '已处理完成（共 ' + auditIds.length + ' 项变更）。';
+    else if (chain.length) finalReply = '已查询完成，但模型未返回文字总结，请再问一次。';
+    else finalReply = '我暂时没明白你的意思，能再说具体一点吗？';
+  }
+
+  const intentOut = createdAll.length ? 'record'
+    : (lastToolName === 'start_day' ? 'start'
+    : (lastToolName === 'review_day' ? 'wrap'
+    : (chain.length ? 'tool' : 'qa')));
+
+  const dataOut = {};
+  if (chain.length) { dataOut.tool = lastToolName; dataOut.chain = chain; }
+  if (createdAll.length) dataOut.created = createdAll;
+  if (recentBucket.length) dataOut.recent = recentBucket.slice(-30);
+  if (pendingAction) dataOut.pending_action = pendingAction;
+  if (top3) { dataOut.top3 = top3; dataOut.kickoff = kickoffSummary; }
+  if (wrapSummary) dataOut.summary = wrapSummary;
+
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      intent: intentOut,
+      confidence: 1,
+      reply: finalReply,
+      data: dataOut,
+      audit_ids: auditIds,
+      undoable: auditIds.length > 0
+    }
+  };
 }
 async function renderWithSkill(intent, slots, facts, fallback, history){
   try{
@@ -2353,23 +3010,46 @@ async function handle(req,res){
     }
   }
 
-  // ===== Agent 对话（意图识别 + 确定性执行 + 短窗口幂等去重）=====
-  if (p==='/api/agent/chat' && method==='POST'){
+  // ===== Agent 对话（统一多轮 Tool-Use 引擎 + SSE 流式 + 短窗口幂等去重）=====
+  if ((p==='/api/agent/chat' || p==='/api/agent/chat/stream') && method==='POST'){
     if(!auth(req)) return json(res,401,{detail:'未登录'});
     const b=await readBody(req);
     const message=String(b.message||'').trim();
     if(!message) return json(res,400,{detail:'消息不能为空'});
+    const isStream = p==='/api/agent/chat/stream';
     const clientMsgId = (typeof b.client_msg_id === 'string' && b.client_msg_id.trim())
       ? b.client_msg_id.trim().slice(0, 128) : '';
+
+    const writeSSE = (eventName, payload) => {
+      if (res.writableEnded) return;
+      try { res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`); } catch(_) {}
+    };
+    const beginSSE = () => {
+      if (res.headersSent) return;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
+      });
+    };
+
     if (clientMsgId) {
       const cached = agentIdemCache.get(clientMsgId);
       if (cached && (Date.now() - cached.ts < AGENT_IDEM_TTL_MS)) {
-        if (cached.status === 'done') return json(res, cached.code, cached.body);
+        if (cached.status === 'done') {
+          if (isStream) { beginSSE(); writeSSE('done', cached.body); return res.end(); }
+          return json(res, cached.code, cached.body);
+        }
         if (cached.status === 'pending') {
           try {
             const out = await cached.promise;
+            if (isStream) { beginSSE(); writeSSE('done', out.body); return res.end(); }
             return json(res, out.code, out.body);
           } catch(e) {
+            if (isStream) { beginSSE(); writeSSE('error', { detail: String(e.message || e) }); return res.end(); }
             return json(res, 500, { detail: String(e.message || e) });
           }
         }
@@ -2377,18 +3057,32 @@ async function handle(req,res){
       let resolveFn, rejectFn;
       const promise = new Promise((r, j) => { resolveFn = r; rejectFn = j; });
       agentIdemCache.set(clientMsgId, { status: 'pending', promise, ts: Date.now() });
+      if (isStream) beginSSE();
       try {
-        const out = await processAgentChat(b, message);
+        const out = await processAgentChat(b, message, isStream ? writeSSE : null);
         agentIdemCache.set(clientMsgId, { status: 'done', code: out.code, body: out.body, ts: Date.now() });
         resolveFn(out);
+        if (isStream) { writeSSE('done', out.body); return res.end(); }
         return json(res, out.code, out.body);
       } catch(e) {
         agentIdemCache.delete(clientMsgId);
         rejectFn(e);
+        if (isStream) { writeSSE('error', { detail: String(e.message || e) }); return res.end(); }
         throw e;
       }
     }
-    const out = await processAgentChat(b, message);
+    if (isStream) {
+      beginSSE();
+      try {
+        const out = await processAgentChat(b, message, writeSSE);
+        writeSSE('done', out.body);
+        return res.end();
+      } catch(e) {
+        writeSSE('error', { detail: String(e.message || e) });
+        return res.end();
+      }
+    }
+    const out = await processAgentChat(b, message, null);
     return json(res, out.code, out.body);
   }
   if (p==='/api/agent/undo' && method==='POST'){
@@ -2522,7 +3216,10 @@ const SINGLE_STEP_TOOLS = new Set([
   'get_ai_config','test_ai','create_key','revoke_key','delete_record','delete_skill'
 ]);
 
-async function processAgentChat(b, message){
+async function processAgentChat(b, message, onEvent){
+  // 复合多轮指令（含序号指代或多动作并列）一律交由统一多轮 Agent 引擎完整处理，避免 L1 单意图正则误截
+  const isCompoundMultiTurn = /第\s*[0-9一二三四五六七八九十]+\s*条|上面第|顺便|并且|同时|再把|删掉|删除|改到明天|改到后天|改到下周/.test(message);
+
   // 1) 明确「标完成/标记完成/标注完成」或上一轮显式带 pending_action==='mark_done' 时的简短确认
   const isExplicitMarkDone = /^(标完成|标记完成|标注完成)[。！!~\s]*$/.test(message);
   const isGenericConfirm = /^(好的?|确认|是|对|可以|嗯)[。！!~\s]*$/.test(message);
@@ -2554,7 +3251,7 @@ async function processAgentChat(b, message){
       const aids=rows.map(x=>x.audit_id).filter(Boolean);
       const txt='已标记 '+ok.length+' 条完成：\n'+ok.map(x=>'· '+x.任务名称+(x.already?'（原本已完成）':'')).join('\n');
       return {code:200,body:{ok:true,intent:'tool',confidence:1,reply:txt,
-        data:{tool:'batch_mark_done',result:rows,source},audit_ids:aids,undoable:aids.length>0}};
+        data:{tool:'batch_mark_done',result:rows,source,recent:recents},audit_ids:aids,undoable:aids.length>0}};
     }
   }
   // 2) 数值确认（按60/改成80/就60）：仅在单条近期 time 记录时自动修改，多条时要求指定
@@ -2569,7 +3266,7 @@ async function processAgentChat(b, message){
     if(recents.length>1){
       return {code:200,body:{ok:true,intent:'tool',confidence:1,
         reply:'刚才有 '+recents.length+' 条时间记录（'+recents.map(x=>'「'+(x['名称']||x.record_id)+'」').join('、')+'），请说明要把哪一条的时长改成 '+val+' 分钟。',
-        data:{tool:'need_target',candidates:recents}}};
+        data:{tool:'need_target',candidates:recents,recent:recents}}};
     }
     const t=recents[0];
     const cur=db.prepare('SELECT record_id,事项,时长 FROM time WHERE record_id=?').get(t.record_id);
@@ -2582,10 +3279,10 @@ async function processAgentChat(b, message){
     const out=[{名称:cur['事项'],ok:true,时长:val,audit_id:aid}];
     const txt='已按 '+val+' 分钟更新 1 条时间记录：\n· '+cur['事项']+' → '+val+'分钟';
     return {code:200,body:{ok:true,intent:'tool',confidence:1,reply:txt,
-      data:{tool:'confirm_duration',result:out},audit_ids:[aid],undoable:true}};
+      data:{tool:'confirm_duration',result:out,recent:recents},audit_ids:[aid],undoable:true}};
   }
-  // 3) 标记完成语义直接走 mark_done（排除问句、未来计划与带时间段的记录）
-  if(!shouldExcludeMarkDone(message) && /标记.*完成|标成.*完成|标为.*完成|设为.*完成|置为.*完成|做完.*了|把.*完成|完成掉|标完成/.test(message)){
+  // 3) 简单单句标记完成语义直接走 mark_done（排除问句、未来计划、带时间段及复合多轮指令）
+  if(!isCompoundMultiTurn && !shouldExcludeMarkDone(message) && /标记.*完成|标成.*完成|标为.*完成|设为.*完成|置为.*完成|做完.*了|把.*完成|完成掉|标完成/.test(message)){
     let kw=message.replace(/^(把|请|帮|帮我|将|标记|标成|标为|设为|置为)/g,'')
       .replace(/(标记为|标成|标为|设为|置为|已完成|完成掉|完成)/g,'')
       .replace(/[了吧]$/g,'')
@@ -2596,14 +3293,16 @@ async function processAgentChat(b, message){
       const mr=await executeTool('mark_done',{keyword:kw});
       const tdata={tool:'mark_done',result:mr};
       if(mr.pending_action) tdata.pending_action=mr.pending_action;
-      if(mr.candidates) tdata.recent=mr.candidates.map(c=>({record_id:c.record_id,table:'task',名称:c['任务名称']||''}));
+      const rbucket=[];
+      collectRecentFromToolResult('mark_done',{keyword:kw},mr,rbucket);
+      if(rbucket.length) tdata.recent=rbucket;
       const treply=await renderToolReply('mark_done',mr,message,b.history);
       return {code:200,body:{ok:true,intent:'tool',confidence:1,reply:treply,data:tdata,
         audit_ids:mr.audit_id?[mr.audit_id]:[],undoable:!!mr.audit_id}};
     }catch(e){ return {code:200,body:{ok:false,intent:'tool',reply:'标记完成失败：'+String(e.message||e).slice(0,150)}}; }
   }
-  // 4) 改优先级——支持按名称匹配或指代 recent，均保存 before 快照可撤销
-  if(/P\s*[012]\s*级?/i.test(message) && /改|设|定|调|修改|分别|依次/.test(message)){
+  // 4) 简单单句改优先级——复合指令交由统一 Agent 处理
+  if(!isCompoundMultiTurn && /P\s*[012]\s*级?/i.test(message) && /改|设|定|调|修改|分别|依次/.test(message)){
     const pr=matchAndSetPriority(message, b.history);
     if(pr && pr.updated.some(x=>x.record_id)){
       const ok=pr.updated.filter(x=>x.record_id);
@@ -2612,12 +3311,13 @@ async function processAgentChat(b, message){
       const editReply='已改 '+ok.length+' 条优先级：\n'+lines.join('\n')+
         (miss.length?'\n未匹配：'+miss.map(x=>x.关键词).join('、'):'')+'\n可撤销。';
       return {code:200,body:{ok:true,intent:'tool',confidence:1,reply:editReply,
-        data:{tool:'update_priority',result:pr},audit_ids:pr.audit_id?[pr.audit_id]:[],undoable:!!pr.audit_id}};
+        data:{tool:'update_priority',result:pr,recent:ok.map(x=>({record_id:x.record_id,table:'task',名称:x.名称}))},
+        audit_ids:pr.audit_id?[pr.audit_id]:[],undoable:!!pr.audit_id}};
     }
   }
-  // 5) 指代「刚才那几条」改期到今天（保存 before 快照可撤销）
+  // 5) 简单指代「刚才那几条」改期到今天
   const editFields={};
-  if(/今天(的)?(计划日|到期日)?/.test(message) && /(改|设|定|调到|放到)/.test(message) && !/今日计划\s*[：:]|今天计划\s*[：:]/.test(message)){
+  if(!isCompoundMultiTurn && /今天(的)?(计划日|到期日)?/.test(message) && /(改|设|定|调到|放到)/.test(message) && !/今日计划\s*[：:]|今天计划\s*[：:]/.test(message)){
     editFields['计划日']=dateToday()+'T00:00:00Z';
     if(/到期日/.test(message) || !/计划日/.test(message)) editFields['到期日']=dateToday()+'T00:00:00Z';
   }
@@ -2627,9 +3327,23 @@ async function processAgentChat(b, message){
       const rows=ur.updated.map(x=>(x.名称||x.record_id.slice(0,8))+' → '+Object.entries(editFields).map(([k,v])=>k+' '+String(v).slice(0,10)).join('、'));
       const editReply='已改 '+ur.updated.length+' 条：\n'+rows.join('\n')+'\n可撤销。';
       return {code:200,body:{ok:true,intent:'tool',confidence:1,reply:editReply,
-        data:{tool:'update_recent',result:ur},audit_ids:ur.audit_id?[ur.audit_id]:[],undoable:!!ur.audit_id}};
+        data:{tool:'update_recent',result:ur,recent:ur.updated.map(x=>({record_id:x.record_id,table:x.table||'task',名称:x.名称}))},
+        audit_ids:ur.audit_id?[ur.audit_id]:[],undoable:!!ur.audit_id}};
     }
   }
+
+  // ===== 主引擎：非 preset_intent 时优先走统一多轮 Native Tool-Use Agent 循环 =====
+  let legacyIntentFromFallback = null;
+  if (!b.preset_intent && getAIConfig().base_url && getAIConfig().api_key) {
+    const unified = await runUnifiedAgentLoop(message, b.history, onEvent);
+    if (unified && !unified.fallbackLegacy) {
+      return unified;
+    }
+    if (unified && unified.legacyIntent) {
+      legacyIntentFromFallback = unified.legacyIntent;
+    }
+  }
+
   let intent;
   if(b.preset_intent==='tool' && b.slots && b.slots.tool_call && b.slots.tool_call.tool){
     intent={intent:'tool',confidence:1,slots:b.slots,reason:'指定工具'};
@@ -2641,6 +3355,8 @@ async function processAgentChat(b, message){
     }
   } else if(b.preset_intent==='create_skill' && b.slots && Object.keys(b.slots).length){
     intent={intent:'create_skill',confidence:1,slots:b.slots,reason:'指定槽位'};
+  } else if(legacyIntentFromFallback){
+    intent=legacyIntentFromFallback;
   } else {
     intent=await classifyIntent(message,b.history);
     if(b.preset_intent==='create_skill') intent.intent='create_skill';
@@ -2671,6 +3387,8 @@ async function processAgentChat(b, message){
   } else if(intent.intent==='start'){
     const k=computeKickoff();
     data.top3=k.最关键3件; data.kickoff=k.总表; data.summary={未完成:k.总表.未完成,逾期:k.总表.逾期未完成,顺延未完:k.总表.顺延未完};
+    const rbucket=[]; collectRecentFromToolResult('start_day',{},k,rbucket);
+    if(rbucket.length) data.recent=rbucket.slice(0,30);
     const fallback='今天重点：'+(k.最关键3件.map(x=>x.任务).join('、')||'无');
     const rendered=await renderWithSkill('start',{__raw:message},
       {日期:k.日期,星期:k.星期,总表:k.总表,最关键3件:k.最关键3件,延期事项:k.延期事项,顺延事项:k.顺延事项,今日事项:k.今日事项,近期事项:k.近期事项,无日期待办:k.无日期待办,依据:k.依据},fallback,b.history);
@@ -2678,6 +3396,8 @@ async function processAgentChat(b, message){
   } else if(intent.intent==='wrap'){
     const rv=computeWrap();
     data.summary=rv;
+    const rbucket=[]; collectRecentFromToolResult('review_day',{},rv,rbucket);
+    if(rbucket.length) data.recent=rbucket.slice(0,30);
     const fallback=rv.一句话;
     const rendered=await renderWithSkill('wrap',{__raw:message},rv,fallback,b.history);
     reply=rendered||fallback;
@@ -2740,11 +3460,14 @@ async function processAgentChat(b, message){
       const cfg=getAIConfig();
       const sys='你是潮汐工作台的 Agent。从工具清单里选一个最合适的工具完成用户请求，只输出严格 JSON：{"tool":"工具名","args":{参数}}，不要解释文字。\n可用工具（名称:说明 参数）:\n'+
         AGENT_TOOLS.map(t=>'- '+t.name+': '+t.desc+' | 参数 '+JSON.stringify(t.params)).join('\n')+
-        '\n用户当前请求：'+message;
+        '\n'+nowContext();
+      const selMsgs=[{role:'system',content:sys}]
+        .concat(historyToMessages(b.history, 16, true))
+        .concat([{role:'user',content:message}]);
       try{
         const r=await fetch(cfg.base_url.replace(/\/+$/,'')+'/chat/completions',{
           method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+cfg.api_key},
-          body:JSON.stringify({model:cfg.model,response_format:{type:'json_object'},messages:[{role:'system',content:sys},{role:'user',content:message}]}),
+          body:JSON.stringify({model:cfg.model,response_format:{type:'json_object'},messages:selMsgs}),
           signal:AbortSignal.timeout(25000)});
         if(!r.ok) throw new Error('HTTP '+r.status);
         const d=await r.json();
@@ -2762,9 +3485,13 @@ async function processAgentChat(b, message){
       for(let step=0; step<5; step++){
         if(!last || !TOOL_NAMES.includes(last.tool)) break;
         const stepArgs = last.args || {};
-        result=await executeTool(last.tool, stepArgs);
+        result=await executeTool(last.tool, stepArgs, { rawMessage: message, history: b.history });
         chain.push({tool:last.tool,args:stepArgs,result});
-        if(result && result.audit_id) auditChain.push(result.audit_id);
+        if(result && Array.isArray(result.audit_ids)){
+          result.audit_ids.forEach(id=>{ if(id && !auditChain.includes(id)) auditChain.push(id); });
+        } else if(result && result.audit_id){
+          auditChain.push(result.audit_id);
+        }
         // 高危操作需要用户确认：立刻中断并返回预览及已产生的 audit_ids
         if(result && result.need_confirm){
           const nm=(result.preview && (result.preview.名称 || result.preview.name || result.preview.id)) || '';
@@ -2781,13 +3508,14 @@ async function processAgentChat(b, message){
           +'若已完成，只输出 {"tool":""}。不要输出其它文字。\n可用工具：\n'
           +AGENT_TOOLS.map(t=>'- '+t.name+': '+t.desc+' | '+JSON.stringify(t.params)).join('\n')
           +'\n原始请求：'+message+'\n已执行：'+JSON.stringify(chain).slice(0,6000);
+        const nextMsgs=[{role:'system',content:nextSys}]
+          .concat(historyToMessages(b.history, 12, true))
+          .concat([{role:'user',content:'已执行结果：'+JSON.stringify(result).slice(0,3000)}]);
         let next=null;
         try{
           const rr=await fetch(cfg.base_url.replace(/\/+$/,'')+'/chat/completions',{
             method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+cfg.api_key},
-            body:JSON.stringify({model:cfg.model,response_format:{type:'json_object'},messages:[
-              {role:'system',content:nextSys},{role:'user',content:'已执行结果：'+JSON.stringify(result).slice(0,3000)}
-            ]}),signal:AbortSignal.timeout(20000)});
+            body:JSON.stringify({model:cfg.model,response_format:{type:'json_object'},messages:nextMsgs}),signal:AbortSignal.timeout(20000)});
           if(!rr.ok) break;
           const dd=await rr.json(); const rw=(dd.choices?.[0]?.message?.content||'').replace(/```json|```/g,'').trim();
           const mm=rw.match(/\{[\s\S]*\}/); const obj=JSON.parse(mm?mm[0]:rw);

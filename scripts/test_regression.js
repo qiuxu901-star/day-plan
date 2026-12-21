@@ -217,10 +217,121 @@ function startMockAI(port) {
         res.end(JSON.stringify({ error: { message: 'SECRET_UPSTREAM_INTERNAL_TOKEN_LEAK' } }));
         return;
       }
-      if (mode === 'qa502' && !sysText.includes('意图分类器')) {
+      if (mode === 'qa502' && (!sysText.includes('意图分类器') || (Array.isArray(body.tools) && body.tools.length > 0))) {
         res.writeHead(502, { 'Content-Type': 'text/html' });
         res.end('<html><body>502 Bad Gateway</body></html>');
         return;
+      }
+
+      // 原生 Tool-Use 统一引擎模式（当请求带 body.tools 时）
+      const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+      const lastMsg = msgs[msgs.length - 1] || {};
+      const lastRole = lastMsg.role;
+      const lastUserMsg = [...msgs].reverse().find(m => m.role === 'user');
+      const curUserText = String((lastUserMsg && lastUserMsg.content) || '');
+
+      const sendNativeMsg = (msgObj) => {
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          if (msgObj.reasoning_content) {
+            res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: null, reasoning_content: msgObj.reasoning_content } }] }) + '\n\n');
+          }
+          if (msgObj.tool_calls && msgObj.tool_calls.length) {
+            msgObj.tool_calls.forEach((tc, idx) => {
+              res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: idx, id: tc.id, type: 'function', function: { name: tc.function.name, arguments: tc.function.arguments } }] } }] }) + '\n\n');
+            });
+          }
+          if (msgObj.content) {
+            const half = Math.max(1, Math.floor(msgObj.content.length / 2));
+            res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: msgObj.content.slice(0, half) } }] }) + '\n\n');
+            res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: msgObj.content.slice(half) } }] }) + '\n\n');
+          }
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: msgObj }] }));
+      };
+
+      if (hasTools) {
+        if (curUserText.includes('统一引擎-查未完成任务')) {
+          if (lastRole !== 'tool') {
+            return sendNativeMsg({
+              role: 'assistant', content: '', reasoning_content: '调用 list_records 查询未完成任务',
+              tool_calls: [{ id: 'call_list_1', type: 'function', function: { name: 'list_records', arguments: JSON.stringify({ table: 'tasks', filters: { '状态': '未完成' }, sort: '日期', limit: 10 }) } }]
+            });
+          }
+          const toolData = JSON.parse(String(lastMsg.content || '{}'));
+          return sendNativeMsg({
+            role: 'assistant',
+            content: '当前共查到 ' + (toolData.returned || 0) + ' 条未完成任务，已为你列出。'
+          });
+        }
+        if (curUserText.includes('把上面第1条和第2条改到明天并把负责人改成徐雅')) {
+          if (lastRole !== 'tool') {
+            // 从历史 assistant 消息中解析注入的 [上文涉及记录: ...] 的真实 record_id
+            const histAll = msgs.map(m => String(m.content || '')).join('\n');
+            const ids = [...histAll.matchAll(/task:([A-Za-z0-9_-]+)/g)].map(m => m[1]).slice(0, 2);
+            return sendNativeMsg({
+              role: 'assistant', content: '', reasoning_content: '直接复用上文 recent 里的 record_id 批量更新',
+              tool_calls: [{ id: 'call_batch_1', type: 'function', function: { name: 'batch_update_records', arguments: JSON.stringify({
+                table: 'task',
+                updates: ids.map(id => ({ record_id: id, fields: { '计划日': '明天', '负责人': '徐雅' } }))
+              }) } }]
+            });
+          }
+          const toolData = JSON.parse(String(lastMsg.content || '{}'));
+          return sendNativeMsg({ role: 'assistant', content: '已批量更新 ' + (toolData.count || 0) + ' 条任务到明天，负责人已设为徐雅。' });
+        }
+        if (curUserText.includes('统一引擎-删除确认测试')) {
+          return sendNativeMsg({
+            role: 'assistant', content: '', reasoning_content: '调用 delete_record 触发确认卡片',
+            tool_calls: [{ id: 'call_del_1', type: 'function', function: { name: 'delete_record', arguments: JSON.stringify({ table: 'task', record_id: 't_dup_2' }) } }]
+          });
+        }
+        if (curUserText.includes('无损时间记录测试')) {
+          if (lastRole !== 'tool') {
+            return sendNativeMsg({
+              role: 'assistant', content: '', reasoning_content: '调用 add_records 写入时间表',
+              tool_calls: [{ id: 'call_add_1', type: 'function', function: { name: 'add_records', arguments: JSON.stringify({
+                table: 'time',
+                items: [{ title: '轻舟项目调试', '备注': '同步定位定级漂移根因', '参与者': '小王', date: '2026-12-10', '开始时间': '13:30', '结束时间': '16:00' }]
+              }) } }]
+            });
+          }
+          return sendNativeMsg({ role: 'assistant', content: '已完整记下这条时间记录。' });
+        }
+        if (curUserText.includes('明天要把方案完成')) {
+          if (lastRole !== 'tool') {
+            return sendNativeMsg({
+              role: 'assistant', content: '', reasoning_content: '调用 add_records 写入未来任务',
+              tool_calls: [{ id: 'call_add_fut', type: 'function', function: { name: 'add_records', arguments: JSON.stringify({
+                table: 'task', items: [{ '任务名称': '完成方案', '计划日': '明天' }]
+              }) } }]
+            });
+          }
+          return sendNativeMsg({ role: 'assistant', content: '已记下明天的任务。' });
+        }
+        if (curUserText.includes('多步半途失败测试')) {
+          // 返回旧式 JSON 以同时覆盖统一引擎→legacy 兼容回退与半途失败保护
+          stepCounter = 0;
+          return sendNativeMsg({
+            role: 'assistant',
+            content: JSON.stringify({
+              intent: 'tool', confidence: 0.99,
+              slots: { tool_call: { tool: 'add_record', args: { table: 'task', fields: { '任务名称': '多步半途提交的任务' } } } },
+              reason: 'test'
+            })
+          });
+        }
+        if (curUserText.includes('长历史无损验证')) {
+          return sendNativeMsg({ role: 'assistant', content: '已收到完整长历史上下文，未截断。' });
+        }
+        if (curUserText.includes('我今天把周报完成了吗')) {
+          return sendNativeMsg({ role: 'assistant', content: '今天关于周报的任务尚未标记完成。' });
+        }
+        return sendNativeMsg({ role: 'assistant', content: 'Mock统一回复：' + curUserText.slice(0, 30) });
       }
 
       let content = '正常';
@@ -986,7 +1097,7 @@ async function main() {
       auditDb.close();
       assert(aud && JSON.parse(aud.detail).user_message === rawTimeMsg, 'audit_log 未保留原始 user_message');
 
-      // 5) 多轮长历史（>1500字）不被 500 字硬截断
+      // 5) 多轮长历史（>1500字）不被 500 字硬截断（统一引擎直接把完整历史送入 LLM）
       const tailMarker = 'TAIL_MARKER_1500_MUST_SURVIVE';
       const longMsg = '前面是一段很长的项目背景描述：' + 'A'.repeat(1400) + tailMarker;
       const beforeReqCount = mockAi.recordedRequests.length;
@@ -996,11 +1107,87 @@ async function main() {
       });
       assert.strictEqual(rLong.status, 200);
       const newReqs = mockAi.recordedRequests.slice(beforeReqCount);
-      assert(newReqs.length >= 2, '应触发意图识别与问答两次 AI 请求');
-      const intentReqText = ((newReqs[0].body && newReqs[0].body.messages) || []).map(m => m.content).join('\n');
-      const qaReqText = ((newReqs[1].body && newReqs[1].body.messages) || []).map(m => m.content).join('\n');
-      assert(intentReqText.includes(tailMarker), 'classifyIntent 仍截断了长历史尾部');
-      assert(qaReqText.includes(tailMarker), 'historyToMessages 仍截断了长历史尾部');
+      assert(newReqs.length >= 1, '应触发统一引擎 AI 请求');
+      const reqText = ((newReqs[0].body && newReqs[0].body.messages) || []).map(m => m.content).join('\n');
+      assert(reqText.includes(tailMarker), '统一引擎历史消息仍截断了长历史尾部');
+    });
+
+    await test('统一多轮 Agent 引擎: 原生 tools + 跨轮 recent 承接 + 批量更新可撤 + 活跃技能加载 + SSE 流式', async () => {
+      // 先在 skills 表新增一个自定义活跃技能，验证运行时自动注入
+      const skRes = await reqJson(apiBase, '/api/skills', {
+        method: 'POST', headers: authHdr,
+        body: { name: 'keyword-task-match', description: '关键词匹配任务', content: 'CUSTOM-ACTIVE-SKILL-MARKER: 按关键词模糊匹配任务' }
+      });
+      assert.strictEqual(skRes.status, 200);
+
+      // 第 1 轮：流式 SSE 查未完成任务（同时验证 table:"tasks"、filters:{"状态":"未完成"}、sort:"日期"、活跃技能注入与 reasoning_content 保留）
+      mockAi.recordedRequests.length = 0;
+      const sseResp = await fetch(apiBase + '/api/agent/chat/stream', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, authHdr),
+        body: JSON.stringify({ message: '统一引擎-查未完成任务', history: [], client_msg_id: 'sse_idem_001' })
+      });
+      assert.strictEqual(sseResp.status, 200);
+      assert(String(sseResp.headers.get('content-type') || '').includes('text/event-stream'), '流式端点未返回 SSE');
+      const sseText = await sseResp.text();
+      assert(sseText.includes('event: status'), 'SSE 缺少 status 进度事件');
+      assert(sseText.includes('event: delta'), 'SSE 缺少 delta 逐字事件');
+      assert(sseText.includes('event: done'), 'SSE 缺少 done 结束事件');
+      const doneMatch = sseText.match(/event: done\ndata: (.+)\n/);
+      assert(doneMatch, 'SSE done 数据缺失');
+      const turn1 = JSON.parse(doneMatch[1]);
+      assert.strictEqual(turn1.ok, true);
+      assert(Array.isArray(turn1.data.recent) && turn1.data.recent.length >= 2, '第 1 轮查询未回传 recent 列表');
+      // 确认只调了 2 次 LLM（非旧版 5 跳），且第 1 次就注入了自定义 active 技能，第 2 次保留了 reasoning_content
+      assert.strictEqual(mockAi.recordedRequests.length, 2, '原生工具查询应仅 2 跳 LLM，实际: ' + mockAi.recordedRequests.length);
+      assert(mockAi.recordedRequests[0].body.messages[0].content.includes('CUSTOM-ACTIVE-SKILL-MARKER'), '自定义活跃技能未注入系统提示词');
+      const turn2AssistantMsg = mockAi.recordedRequests[1].body.messages.find(m => m.role === 'assistant' && m.tool_calls);
+      assert(turn2AssistantMsg && turn2AssistantMsg.reasoning_content, '第 2 跳未保留思考模型 reasoning_content');
+      // 验证 list_records 正确过滤了「未完成」（不含已完成任务 t_dup_1）
+      const listedIds = turn1.data.recent.map(x => x.record_id);
+      assert(!listedIds.includes('t_dup_1'), 'filters 状态:未完成 仍返回了已完成记录');
+
+      // 第 2 轮：多轮衔接，直接指代“上面第1条和第2条改到明天并把负责人改成徐雅”，走 batch_update_records
+      const historyTurn2 = [
+        { role: 'me', text: '统一引擎-查未完成任务' },
+        { role: 'ai', text: turn1.reply, recent: turn1.data.recent }
+      ];
+      mockAi.recordedRequests.length = 0;
+      const turn2Res = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr,
+        body: { message: '把上面第1条和第2条改到明天并把负责人改成徐雅', history: historyTurn2 }
+      });
+      assert.strictEqual(turn2Res.status, 200);
+      assert.strictEqual(turn2Res.json.ok, true);
+      assert.strictEqual(turn2Res.json.undoable, true);
+      assert.strictEqual(turn2Res.json.audit_ids.length, 1);
+      // 验证第 2 轮发给 LLM 的历史消息中确实携带了 [上文涉及记录: ...]
+      const sentMsgs = mockAi.recordedRequests[0].body.messages;
+      assert(sentMsgs.some(m => m.role === 'assistant' && String(m.content).includes('上文涉及记录')), '多轮历史未注入 recent 锚点');
+      // 校验两条记录均已真实写入明天日期与负责人=徐雅
+      const targetIds = turn1.data.recent.slice(0, 2).map(x => x.record_id);
+      for (const rid of targetIds) {
+        const row = await reqJson(apiBase, '/api/v1/task/' + rid, { headers: authHdr });
+        assert.strictEqual(row.json['负责人'], '徐雅', '批量更新负责人未落库: ' + rid);
+      }
+      // 一键撤销批量更新，验证 2 条均回滚
+      const undoBatch = await reqJson(apiBase, '/api/agent/undo', {
+        method: 'POST', headers: authHdr, body: { audit_ids: turn2Res.json.audit_ids }
+      });
+      assert.strictEqual(undoBatch.json.undone, 2, '批量更新撤销未全部回滚');
+      for (const rid of targetIds) {
+        const row = await reqJson(apiBase, '/api/v1/task/' + rid, { headers: authHdr });
+        assert.notStrictEqual(row.json['负责人'], '徐雅', '撤销后负责人未恢复: ' + rid);
+      }
+
+      // 第 3 轮：统一引擎触发 delete_record 安全确认卡片（不被意图层当闲聊拒掉）
+      const delAsk = await reqJson(apiBase, '/api/agent/chat', {
+        method: 'POST', headers: authHdr, body: { message: '统一引擎-删除确认测试', history: [] }
+      });
+      assert.strictEqual(delAsk.json.need_confirm, true);
+      assert(delAsk.json.data && delAsk.json.data.confirm_call && delAsk.json.data.confirm_call.tool === 'delete_record');
+      // 清理测试技能
+      await reqJson(apiBase, '/api/skills/' + skRes.json.id, { method: 'DELETE', headers: authHdr });
     });
 
     // ==================== 前端 JSDOM 交互回归测试 ====================

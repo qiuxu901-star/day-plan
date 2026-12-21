@@ -3996,11 +3996,15 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     var emp=$('agentEmpty'); if(emp) emp.style.display='none';
     box.appendChild(d); box.scrollTop=box.scrollHeight;
   }
-  function agentTyping(on){
+  function agentTyping(on, statusText){
     var box=$('agentThread'); if(!box) return;
     var old=box.querySelector('.agent-typing');
     if(on){
-      if(old) return;
+      if(old){
+        var sp=old.querySelector('span');
+        if(sp && statusText) sp.textContent=statusText;
+        return;
+      }
       var d=document.createElement('div'); d.className='agent-typing';
       d.innerHTML='<svg viewBox="0 0 52 30" aria-hidden="true">'+
         '<path class="tw-body" d="M6 16c3-6 13-7 20-3 3 2 6 4 11 2-1 4-5 6-9 5-6 4-15 4-20 0-2-1-3-2-2-4z"/>'+
@@ -4008,7 +4012,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
         '<circle cx="14" cy="14" r="1" fill="var(--card)"/>'+
         '<path class="tw-wave" d="M2 26h14m6 0h14m6 0h8"/>'+
         '<circle class="tw-bubble" cx="30" cy="7" r="1.6"/></svg>'+
-        '<span>鲸鱼正在想…</span>';
+        '<span>'+escHtml(statusText||'鲸鱼正在想…')+'</span>';
       box.appendChild(d); box.scrollTop=box.scrollHeight;
     } else if(old) old.remove();
   }
@@ -4027,7 +4031,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     // 消息已发出即清空输入框（无论后续成功/失败/等待），避免重复发送
     if(inp){ inp.value=''; autoSizeAgentInput(); }
     if(!reuseMsgId) agentBubble('me', renderUserCard(text));
-    agentTyping(true);
+    agentTyping(true, '鲸鱼正在想…');
     // 发送前取 history 快照，避免当前输入在后端重复出现两次
     var histSnapshot=agentState.history.slice();
     if(!reuseMsgId){
@@ -4036,17 +4040,93 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
     var clientMsgId=reuseMsgId || genClientMsgId();
     var body={message:text,history:histSnapshot,client_msg_id:clientMsgId};
     if(preset) body.preset_intent=preset;
-    // 带 client_msg_id 幂等标识；写接口不再盲目自动重发，防网络抖动/超时制造双写
+    var streamBubble=null, streamAcc='';
+    function ensureStreamBubble(){
+      if(streamBubble) return streamBubble;
+      agentTyping(false);
+      var box=$('agentThread'); if(!box) return null;
+      var emp=$('agentEmpty'); if(emp) emp.style.display='none';
+      streamBubble=document.createElement('div');
+      streamBubble.className='agent-bubble ai';
+      box.appendChild(streamBubble);
+      return streamBubble;
+    }
+    function cleanupStreamBubble(){
+      if(streamBubble && streamBubble.parentNode) streamBubble.parentNode.removeChild(streamBubble);
+      streamBubble=null;
+    }
+    // 带 client_msg_id 幂等标识；优先走 SSE 流式（实时状态+逐字输出），不支持流式环境自动回落 JSON
     function doChat(){
       var ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
-      var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 90000) : null;
-      var opts={method:'POST',body:JSON.stringify(body)};
+      var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 110000) : null;
+      var canStream = (typeof TextDecoder!=='undefined') && (typeof ReadableStream!=='undefined') && !preset;
+      var endpoint = canStream ? '/agent/chat/stream' : '/agent/chat';
+      var base = (typeof API_BASE==='string') ? API_BASE : '/workboard/api';
+      var headers = {'Content-Type':'application/json','Authorization':'Bearer '+(localStorage.getItem('wb_token')||'')};
+      var opts = {method:'POST',headers:headers,body:JSON.stringify(body)};
       if(ctl) opts.signal=ctl.signal;
-      return wbApi('/agent/chat',opts).finally(function(){ if(timer) clearTimeout(timer); });
+      return fetch(base + endpoint, opts).then(function(r){
+        if(r.status===401){
+          localStorage.removeItem('wb_token');
+          if(typeof wbShowLogin==='function') wbShowLogin();
+          throw new Error('请先登录');
+        }
+        if(!r.ok){
+          return r.json().then(function(e){ throw new Error((e&&e.detail)||('HTTP '+r.status)); })
+            .catch(function(err){ if(err&&err.message&&!/Unexpected token|JSON/i.test(err.message)) throw err; throw new Error('HTTP '+r.status); });
+        }
+        var ctype = (r.headers && typeof r.headers.get==='function') ? String(r.headers.get('content-type')||'') : '';
+        if(canStream && ctype.indexOf('text/event-stream')>=0 && r.body && typeof r.body.getReader==='function'){
+          var reader=r.body.getReader(), dec=new TextDecoder('utf-8'), buf='', donePayload=null;
+          function handleFrame(frame){
+            var ev='message', dataLines=[];
+            frame.split('\n').forEach(function(ln){
+              if(ln.indexOf('event:')===0) ev=ln.slice(6).trim();
+              else if(ln.indexOf('data:')===0) dataLines.push(ln.slice(5).trim());
+            });
+            if(!dataLines.length) return;
+            var obj; try{ obj=JSON.parse(dataLines.join('\n')); }catch(_){ return; }
+            if(ev==='status' && obj && obj.text){
+              if(!streamBubble) agentTyping(true, obj.text);
+            } else if(ev==='delta' && obj && obj.text){
+              streamAcc += obj.text;
+              var sb=ensureStreamBubble();
+              if(sb){
+                sb.innerHTML=mdToHtml(streamAcc);
+                var box=$('agentThread'); if(box) box.scrollTop=box.scrollHeight;
+              }
+            } else if(ev==='done'){
+              donePayload=obj;
+            } else if(ev==='error'){
+              throw new Error((obj&&obj.detail)||'流式响应出错');
+            }
+          }
+          function pump(){
+            return reader.read().then(function(res){
+              if(res.done){
+                if(buf.trim()) handleFrame(buf.trim());
+                if(donePayload) return donePayload;
+                return {ok:true,intent:'qa',reply:streamAcc||'（无返回）',data:{}};
+              }
+              buf += dec.decode(res.value,{stream:true});
+              var idx;
+              while((idx=buf.indexOf('\n\n'))>=0){
+                var frame=buf.slice(0,idx).trim();
+                buf=buf.slice(idx+2);
+                if(frame) handleFrame(frame);
+              }
+              return pump();
+            });
+          }
+          return pump();
+        }
+        return r.json();
+      }).finally(function(){ if(timer) clearTimeout(timer); });
     }
     return doChat()
       .then(function(r){
         agentTyping(false);
+        cleanupStreamBubble();
         if(r.need_confirm && r.intent==='create_skill' && r.preview){
           renderSkillPreview(r.preview, r.reply);
           agentState.history.push({role:'ai',text:'（已生成技能草稿，等待确认）',ts:Date.now()}); saveAgentHistory();
@@ -4054,7 +4134,9 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
         }
         if(r.need_confirm && r.intent==='tool' && r.data && r.data.confirm_call){
           renderToolConfirmCard(r);
-          agentState.history.push({role:'ai',text:(r.reply||'（等待确认高危操作）').slice(0,20000),ts:Date.now()}); saveAgentHistory();
+          var cEntry={role:'ai',text:(r.reply||'（等待确认高危操作）').slice(0,20000),ts:Date.now()};
+          if(r.data && r.data.recent && r.data.recent.length) cEntry.recent=r.data.recent;
+          agentState.history.push(cEntry); saveAgentHistory();
           return;
         }
         var html=mdToHtml(r.reply||'');
@@ -4072,6 +4154,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
       })
       .catch(function(e){
         agentTyping(false);
+        cleanupStreamBubble();
         var box=$('agentThread');
         var d=document.createElement('div'); d.className='agent-bubble ai';
         d.innerHTML='连接中断了（'+escHtml(e.message)+'）。如未落库可点击重试（同条消息幂等去重）。';
