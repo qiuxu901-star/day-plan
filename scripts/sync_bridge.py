@@ -80,6 +80,21 @@ def resolve_skill_dir(env_dir=None, candidates=None, search_roots=None):
     return _DEFAULT_SKILL_CANDIDATES[0]
 
 
+def resolve_python_bin():
+    """选择 Python >= 3.8 的解释器执行 WorkBuddy 新版脚本（新版脚本含 := 海象运算符，3.7 会报 SyntaxError）。"""
+    if sys.version_info >= (3, 8) and sys.executable:
+        return sys.executable
+    for cand in (
+        "/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return sys.executable or "python3"
+
+
+PYTHON_BIN = resolve_python_bin()
 SKILL_DIR = resolve_skill_dir()
 
 
@@ -301,7 +316,7 @@ def platform_query(dbid, page_size=200):
     rows, cursor = [], ""
     sdir = get_skill_dir()
     while True:
-        args = ["python3", str(sdir / "query_database_record.py"),
+        args = [PYTHON_BIN, str(sdir / "query_database_record.py"),
                 "--database-id", dbid, "--page-size", str(page_size)]
         if cursor:
             args += ["--start-cursor", cursor]
@@ -330,7 +345,7 @@ def field_types(dbid):
         return _SCHEMA_CACHE[dbid]
     sdir = get_skill_dir()
     p = subprocess.run(
-        ["python3", str(sdir / "get_database_schema.py"),
+        [PYTHON_BIN, str(sdir / "get_database_schema.py"),
          "--database-id", dbid], capture_output=True, text=True, timeout=120)
     raw = p.stdout.strip()
     i = raw.find("{")
@@ -381,16 +396,16 @@ def platform_write(dbid, op, rid, payload):
               "delete": "batch_delete_database_records.py"}[op]
     if op == "add":
         recs = [wrap_oneof(payload, field_types(dbid))]
-        args = ["python3", str(sdir / script),
+        args = [PYTHON_BIN, str(sdir / script),
                 "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     elif op == "update":
         recs = [{"record_id": rid,
                  "properties": wrap_oneof(payload, field_types(dbid))}]
-        args = ["python3", str(sdir / script),
+        args = [PYTHON_BIN, str(sdir / script),
                 "--database-id", dbid, "--records", json.dumps(recs, ensure_ascii=False)]
     else:
         # 删除脚本要的是 --record-ids（ID 列表），不是 --records 对象数组
-        args = ["python3", str(sdir / script),
+        args = [PYTHON_BIN, str(sdir / script),
                 "--database-id", dbid, "--record-ids", json.dumps([rid], ensure_ascii=False)]
     p = subprocess.run(args, capture_output=True, text=True, timeout=180)
     try:
