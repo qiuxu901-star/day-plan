@@ -705,7 +705,7 @@ const OPENAI_AGENT_TOOLS = [
     description: '按自然语言问句跨 task/time/inbox/review/week 检索历史记录。',
     parameters: { type: 'object', properties: { question: { type: 'string' } }, required: ['question'] } } },
   { type: 'function', function: { name: 'add_records',
-    description: '写入一条或多条业务记录。task: 任务名称/状态/优先级/计划日/到期日/开始时间/结束时间/事项类型/负责人/备注；subtask: 父任务ID/子项名称/状态/优先级；time: 事项/日期/开始时间/结束时间/时长/分类/任务ID/备注；inbox: 内容/类型(收集|问题|思考)/标签/来源。必须保留用户原话全部细节。',
+    description: '写入一条或多条业务记录。task: 任务名称/状态(仅允许 待办|进行中|已完成，新建默认待办，切勿填"未完成")/优先级(P0|P1|P2)/计划日/到期日/开始时间/结束时间/事项类型/负责人/备注；subtask: 父任务ID/子项名称/状态(待办|进行中|已完成)/优先级；time: 事项/日期/开始时间/结束时间/时长/分类/任务ID/备注；inbox: 内容/类型(收集|问题|思考)/标签/来源。必须保留用户原话全部细节。',
     parameters: { type: 'object', properties: {
       table: { type: 'string', enum: TABLES },
       items: { type: 'array', items: { type: 'object', additionalProperties: true } }
@@ -740,7 +740,7 @@ const OPENAI_AGENT_TOOLS = [
       record_id: { type: 'string' }
     }, required: ['table', 'record_id'] } } },
   { type: 'function', function: { name: 'convert_inbox_to_task',
-    description: '将一条收集箱记录转为正式任务，并把收集箱状态更新为「已转任务」且绑定转任务ID。',
+    description: '将一条收集箱记录转为正式任务，并把收集箱状态更新为「已转任务」且绑定转任务ID。task_fields 中 状态 仅允许 待办|进行中|已完成（默认待办，勿填"未完成"），优先级 仅允许 P0|P1|P2。',
     parameters: { type: 'object', properties: {
       inbox_id: { type: 'string' },
       task_fields: { type: 'object', additionalProperties: true }
