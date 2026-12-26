@@ -53,7 +53,8 @@ if [ -n "$NODE_BIN" ]; then
   for f in "$REPO"/lib/*.js; do
     [ -f "$f" ] && "$NODE_BIN" -c "$f"
   done
-  echo "    server.js 及 lib/*.js 语法预检通过 ($("$NODE_BIN" -v))"
+  "$NODE_BIN" "$REPO/scripts/lint_prompts.js"
+  echo "    server.js、lib/*.js 语法及提示词 Lint 预检通过 ($("$NODE_BIN" -v))"
 else
   echo "    ⚠️  未找到 node 可执行文件，无法执行语法预检"
   exit 1
