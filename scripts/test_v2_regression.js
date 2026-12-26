@@ -287,20 +287,20 @@ async function waitReady() {
     const mcpHdr = { 'Content-Type': 'application/json', 'X-API-Key': apiKey };
     const mInit = await req('/api/mcp', { method: 'POST', headers: mcpHdr, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) });
     const mList = await req('/api/mcp', { method: 'POST', headers: mcpHdr, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) });
-    assert(mInit.status === 200 && mList.body.result.tools.length === 17, 'MCP initialize 与 17 工具列表正常');
+    assert(mInit.status === 200 && mList.body.result.tools.length === 18, 'MCP initialize 与 18 工具列表正常');
     const mSchema = await req('/api/mcp', { method: 'POST', headers: mcpHdr, body: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'tide_get_schema', arguments: {} } }) });
     assert(!mSchema.body.result.isError && mSchema.body.result.content[0].text.includes('"schema_version": 2'), 'MCP tide_get_schema 返回 v2 字段与写入规范');
 
     const mAdd1 = await req('/api/mcp', {
       method: 'POST', headers: mcpHdr,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', items: [{ 任务名称: 'MCP幂等项', 计划日: '明天' }], idempotency_key: 'mcp-k-1' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', source: 'clara', items: [{ 任务名称: 'MCP幂等项', 计划日: '明天' }], idempotency_key: 'mcp-k-1' } } })
     });
     const mAdd2 = await req('/api/mcp', {
       method: 'POST', headers: mcpHdr,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', items: [{ 任务名称: 'MCP幂等项', 计划日: '明天' }], idempotency_key: 'mcp-k-1' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'tide_add_records', arguments: { table: 'task', source: 'clara', items: [{ 任务名称: 'MCP幂等项', 计划日: '明天' }], idempotency_key: 'mcp-k-1' } } })
     });
     const mcpRows = await req('/api/v1/task?keyword=' + encodeURIComponent('MCP幂等项'), { headers: authHdr });
-    assert(!mAdd1.body.result.isError && !mAdd2.body.result.isError && mcpRows.body.total === 1, 'MCP tide_add_records 幂等键生效（仅落库 1 条）');
+    assert(!mAdd1.body.result.isError && !mAdd2.body.result.isError && mcpRows.body.total === 1 && mcpRows.body.items[0]['来源'] === 'mcp:clara', 'MCP tide_add_records 幂等与 source 来源标注生效');
 
     // 12. 同步旁路退役检查
     const syncPush = await req('/api/sync/push', { method: 'POST', headers: authHdr, body: JSON.stringify({ table: 'task', records: [] }) });

@@ -822,6 +822,7 @@ function renderTaskCardHtml(t, opts){
   if (plan && plan !== due) html += '<span>计划 ' + esc(plan) + '</span>';
   if (t['开始时间']) html += '<span>' + esc(t['开始时间']) + (t['结束时间'] ? '–' + esc(t['结束时间']) : '') + '</span>';
   if (t['事项类型']) html += '<span class="tag tag-cat">' + esc(t['事项类型']) + '</span>';
+  if (t['来源'] && t['来源'] !== '手动') html += '<span class="tag tag-cat">via ' + esc(t['来源']) + '</span>';
   if (t['负责人']) html += '<span>@' + esc(t['负责人']) + '</span>';
   if (subs.length) html += '<button class="btn btn-sm btn-ghost" data-expand-sub="' + esc(t.record_id) + '" style="padding:1px 6px">子项 ' + subDone + '/' + subs.length + (expanded ? ' ▾' : ' ▸') + '</button>';
   html += '</div></div>';
@@ -1073,6 +1074,7 @@ function renderInboxView(){
         '<div class="task-meta"><span class="tag tag-cat">' + esc(x['类型']||'收集') + '</span>' +
         '<span class="tag tag-status">' + esc(x['状态']||'待处理') + '</span>' +
         (x['标签'] ? '<span>#' + esc(x['标签']) + '</span>' : '') +
+        (x['来源'] && x['来源'] !== '手动' ? '<span class="tag tag-cat">via ' + esc(x['来源']) + '</span>' : '') +
         '<span>' + esc(d10(x['记录日期'])) + '</span></div></div>' +
         '<div class="task-ops">' +
         (canConvert ? '<button class="btn btn-sm btn-primary" data-convert-inbox="' + esc(x.record_id) + '">转为任务</button>' : '') +
@@ -1271,6 +1273,60 @@ function sendToAgent(msg, opts){
   });
 }
 
+// SSE 流式对话（支持实时工具状态与打字机输出，不支持流式时自动回退 /agent/chat）
+function sendToAgentStream(msg, opts, onStatus, onDelta){
+  opts = opts || {};
+  var cid = 'web_' + Date.now() + '_' + Math.random().toString(36).slice(2,8);
+  return fetch(API_BASE + '/agent/chat/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + (localStorage.getItem(TOKEN_KEY) || '')
+    },
+    body: JSON.stringify({
+      message: msg,
+      client_msg_id: cid,
+      preset_intent: opts.preset_intent,
+      slots: opts.slots
+    })
+  }).then(function(r){
+    if (r.status === 401) { localStorage.removeItem(TOKEN_KEY); showLogin(); throw new Error('请先登录'); }
+    if (!r.ok) return r.json().catch(function(){ return {}; }).then(function(e){ throw new Error((e && e.detail) || ('HTTP ' + r.status)); });
+    if (!r.body || !r.body.getReader) return sendToAgent(msg, opts);
+    var reader = r.body.getReader();
+    var decoder = new TextDecoder('utf-8');
+    var buf = '', curEvent = '', donePayload = null;
+    function pump(){
+      return reader.read().then(function(chunk){
+        if (chunk.done) return donePayload || {ok:true, reply:''};
+        buf += decoder.decode(chunk.value, {stream:true});
+        var idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          var line = buf.slice(0, idx).replace(/\r$/, '');
+          buf = buf.slice(idx + 1);
+          if (line.startsWith('event:')) {
+            curEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            var raw = line.slice(5).trim();
+            if (!raw) continue;
+            try {
+              var obj = JSON.parse(raw);
+              if (curEvent === 'status' && onStatus) onStatus(obj.text || '');
+              else if (curEvent === 'delta' && onDelta) onDelta(obj.text || '');
+              else if (curEvent === 'done') donePayload = obj;
+              else if (curEvent === 'error') throw new Error(obj.detail || '处理失败');
+            } catch (err) {
+              if (curEvent === 'error') throw err;
+            }
+          }
+        }
+        return pump();
+      });
+    }
+    return pump();
+  });
+}
+
 function doUndo(auditIds, btnEl){
   if (!auditIds || !auditIds.length) return;
   api('/agent/undo', {method:'POST', body:JSON.stringify({audit_ids: auditIds})})
@@ -1289,11 +1345,17 @@ function handleQuickSend(){
   var fb = $('quickFeedback');
   fb.classList.add('show');
   fb.textContent = '潮汐正在处理…';
-  sendToAgent(msg).then(function(res){
-    fb.innerHTML = '<div>' + esc(res.reply || '已处理') + '</div>';
+  var streamed = '';
+  sendToAgentStream(msg, {}, function(st){
+    if (!streamed) fb.textContent = st || '处理中…';
+  }, function(delta){
+    streamed += delta;
+    fb.textContent = streamed;
+  }).then(function(res){
+    fb.innerHTML = '<div>' + esc((res && res.reply) || streamed || '已处理') + '</div>';
     var bar = document.createElement('div');
     bar.className = 'quick-fb-actions';
-    if (res.undoable && res.audit_ids && res.audit_ids.length) {
+    if (res && res.undoable && res.audit_ids && res.audit_ids.length) {
       var uBtn = document.createElement('button');
       uBtn.className = 'btn btn-sm';
       uBtn.style.cssText = 'background:rgba(255,255,255,.2);color:#fff;border:0';
@@ -1372,13 +1434,24 @@ function handleAgentSend(overrideMsg){
   if (!msg) return;
   if (!overrideMsg) inp.value = '';
   STATE.chatHistory.push({role:'me', text:msg});
+  var aiIdx = STATE.chatHistory.length;
   STATE.chatHistory.push({role:'ai', text:'思考与执行中…'});
   renderAgentView();
-  sendToAgent(msg).then(function(){
+  var streamed = '';
+  sendToAgentStream(msg, {}, function(st){
+    if (!streamed) {
+      STATE.chatHistory[aiIdx].text = st || '执行中…';
+      renderAgentView();
+    }
+  }, function(delta){
+    streamed += delta;
+    STATE.chatHistory[aiIdx].text = streamed;
+    renderAgentView();
+  }).then(function(){
     loadAgentHistory();
     loadCoreData();
   }).catch(function(e){
-    STATE.chatHistory[STATE.chatHistory.length - 1] = {role:'ai', text:'处理失败：' + e.message};
+    STATE.chatHistory[aiIdx] = {role:'ai', text:'处理失败：' + e.message};
     renderAgentView();
   });
 }
